@@ -1,0 +1,215 @@
+use alloy::primitives::{address, Address, U256};
+use anyhow::{Context, Result};
+use std::str::FromStr;
+
+/// Base Mainnet (Chain ID 8453) 官方核心合约与代币地址
+pub mod base_addresses {
+    use super::*;
+
+    pub const CHAIN_ID: u64 = 8453;
+
+    // 核心基础代币 + Base 高波动零税蓝筹/中盘活跃代币
+    pub const WETH: Address = address!("4200000000000000000000000000000000000006");
+    pub const USDC: Address = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    pub const USDBC: Address = address!("d9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA");
+    pub const CBBTC: Address = address!("cbB7C0000aB88B473b1f5aFd9ef808440eed33Bf");
+    pub const AERO: Address = address!("940181a94A35A4569E4529A3CDfB74e38FD98631");
+    pub const CBETH: Address = address!("2ae3f1ec739f50433278faa5667e7233bf0dec22");
+    pub const WSTETH: Address = address!("c1CBa3fCea344f92D9239c08C0568f6F2F0ee452");
+    pub const EURC: Address = address!("60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42");
+    pub const VIRTUAL: Address = address!("0b3e328455c4059EEb9e3f84b5543F74E24e7E1b");
+    pub const BRETT: Address = address!("532f27101965dd16442E59d40670FaF5eBB142E4");
+    pub const DEGEN: Address = address!("4ed4E862860beD51a9570b96d89aF5E1B0Efefed");
+    pub const TOSHI: Address = address!("AC1Bd2486aAf3B5C0fc3Fd868558b082a531B2B4");
+    pub const MORPHO: Address = address!("BAa5CC21fd487B8Fcc2F632f3F4E8D37262a0842");
+    pub const WELL: Address = address!("A88594D404727625A9437C3f886C7643872296AE");
+
+    // Uniswap V2 on Base
+    pub const UNISWAP_V2_FACTORY: Address = address!("8909Dc15e40173Ff4699343b6eB8132c65e18eC6");
+    pub const UNISWAP_V2_ROUTER02: Address = address!("4752ba5DBc23f44D87826276BF6Fd6b1C372aD24");
+
+    // Uniswap V3 on Base
+    pub const UNISWAP_V3_FACTORY: Address = address!("33128a8fC17869897dcE68Ed026d694621f6FDfD");
+    pub const UNISWAP_V3_QUOTER_V2: Address = address!("3d4e44Eb1374240CE5F1B871ab261CD16335B76a");
+    pub const UNISWAP_V3_SWAP_ROUTER02: Address =
+        address!("2626664c2603336E57B271c5C0b26F421741e481");
+
+    // Aerodrome Finance on Base (V2 PoolFactory + Slipstream CLFactory + CL QuoterV2)
+    pub const AERODROME_V2_FACTORY: Address = address!("420DD381b31aEf6683db6B902084cB0FFECe40Da");
+    pub const AERODROME_CL_FACTORY: Address = address!("5e7BB104d84c7CB9B682AaC2F3d509f5F406809A");
+    pub const AERODROME_CL_QUOTER_V2: Address =
+        address!("254cF9E1E6e233aa1AC962CB9B05b2cfeAaE15b0");
+
+    // PancakeSwap V3 on Base
+    pub const PANCAKE_V3_FACTORY: Address = address!("0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865");
+    pub const PANCAKE_V3_QUOTER_V2: Address = address!("B048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997");
+
+    // SushiSwap V3 on Base
+    pub const SUSHI_V3_FACTORY: Address = address!("c35DADB65012eC5796536bD9864eD8773aBc74C4");
+    pub const SUSHI_V3_QUOTER_V2: Address = address!("b1E835Dc2785b52265711e17fCCb0fd018226a6e");
+
+    // UniswapX & Permit2 on Base
+    pub const UNISWAPX_PRIORITY_ORDER_REACTOR: Address =
+        address!("000000001Ec5656dcdB24D90DFa42742738De729");
+    pub const PERMIT2: Address = address!("000000000022D473030F116dDEE9F6B43aC78BA3");
+
+    // Base 官方基础设施合约（Multicall3 + OP Stack L1 GasPriceOracle）
+    pub const MULTICALL3: Address = address!("cA11bde05977b3631167028862bE2a173976CA11");
+    pub const GAS_PRICE_ORACLE: Address = address!("420000000000000000000000000000000000000F");
+}
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub chain_id: u64,
+    pub http_rpc_url: String,
+    pub ws_rpc_url: String,
+    /// 可选多节点并发广播 RPC 列表（逗号分隔 `BROADCAST_RPCS`，实盘时与主 HTTP RPC 并行直达 Sequencer）
+    pub broadcast_rpc_urls: Vec<String>,
+    pub shadow_mode: bool,
+    pub min_profit_wei: U256,
+    pub estimated_gas_units: u64,
+    pub executor_address: Option<Address>,
+    pub private_key: Option<String>,
+    pub max_priority_fee_wei: u128,
+    /// 动态竞价比例（bps，默认 3500 = 将模拟利润的 35% 折算为 Priority Fee 抢占 Base 区块顶部）
+    pub profit_bribe_bps: u64,
+    /// 实盘 DEX 套利跳过远程 `eth_call` 预模拟直接本地签名并发广播（默认 false；仅影响 DEX 套利，不影响 UniswapX 意图单）
+    pub skip_preflight_sim: bool,
+    pub enable_intents: bool,
+    pub uniswapx_api_url: String,
+    pub intent_poll_interval_ms: u64,
+    /// 日内最大允许净亏损止损线（UTC 自然日，wei，0 表示不限制，默认 0.01 ETH）
+    pub max_daily_loss_wei: U256,
+    /// JSONL 交易与复盘日志落盘路径（默认 ./data/trades.jsonl；设为空禁用）
+    pub journal_path: Option<String>,
+    /// 可选 Prometheus `/metrics` & `/healthz` 绑定地址（如 127.0.0.1:9090）
+    pub metrics_bind_addr: Option<String>,
+    /// 可选 Telegram 告警 Bot Token / Chat ID 与通用 Webhook URL
+    pub telegram_bot_token: Option<String>,
+    pub telegram_chat_id: Option<String>,
+    pub alert_webhook_url: Option<String>,
+}
+
+impl AppConfig {
+    pub fn from_env() -> Result<Self> {
+        let _ = dotenvy::dotenv();
+
+        let http_rpc_url = std::env::var("BASE_HTTP_RPC")
+            .unwrap_or_else(|_| "https://base-rpc.publicnode.com".to_string());
+        let ws_rpc_url = std::env::var("BASE_WS_RPC")
+            .unwrap_or_else(|_| "wss://base-rpc.publicnode.com".to_string());
+        let shadow_mode = std::env::var("SHADOW_MODE")
+            .unwrap_or_else(|_| "true".to_string())
+            .parse::<bool>()
+            .context("invalid SHADOW_MODE boolean")?;
+        let min_profit_str =
+            std::env::var("MIN_PROFIT_WEI").unwrap_or_else(|_| "500000000000000".to_string());
+        let min_profit_wei =
+            U256::from_str_radix(&min_profit_str, 10).context("invalid MIN_PROFIT_WEI")?;
+        let estimated_gas_units = std::env::var("ESTIMATED_GAS_UNITS")
+            .unwrap_or_else(|_| "220000".to_string())
+            .parse::<u64>()
+            .context("invalid ESTIMATED_GAS_UNITS")?;
+
+        let executor_address = match std::env::var("ARB_EXECUTOR_ADDRESS") {
+            Ok(s) if !s.trim().is_empty() => {
+                Some(Address::from_str(s.trim()).context("invalid ARB_EXECUTOR_ADDRESS")?)
+            }
+            _ => None,
+        };
+
+        let private_key = std::env::var("PRIVATE_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let broadcast_rpc_urls: Vec<String> = std::env::var("BROADCAST_RPCS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != &http_rpc_url)
+            .collect();
+
+        let max_priority_fee_wei = std::env::var("MAX_PRIORITY_FEE_WEI")
+            .unwrap_or_else(|_| "5000000000".to_string()) // 默认 5 gwei 上限，避免高利润单被 0.005 gwei 锁死
+            .parse::<u128>()
+            .context("invalid MAX_PRIORITY_FEE_WEI")?;
+
+        let profit_bribe_bps = std::env::var("PROFIT_BRIBE_BPS")
+            .unwrap_or_else(|_| "3500".to_string())
+            .parse::<u64>()
+            .context("invalid PROFIT_BRIBE_BPS")?
+            .min(9_000);
+
+        let skip_preflight_sim = std::env::var("SKIP_PREFLIGHT_SIM")
+            .unwrap_or_else(|_| "false".to_string())
+            .parse::<bool>()
+            .context("invalid SKIP_PREFLIGHT_SIM boolean")?;
+
+        let enable_intents = std::env::var("ENABLE_INTENTS")
+            .unwrap_or_else(|_| "true".to_string())
+            .parse::<bool>()
+            .context("invalid ENABLE_INTENTS boolean")?;
+        let uniswapx_api_url = std::env::var("UNISWAPX_API_URL")
+            .unwrap_or_else(|_| "https://api.uniswap.org/v2/orders".to_string());
+        let intent_poll_interval_ms = std::env::var("INTENT_POLL_INTERVAL_MS")
+            .unwrap_or_else(|_| "1500".to_string())
+            .parse::<u64>()
+            .context("invalid INTENT_POLL_INTERVAL_MS")?;
+
+        let max_daily_loss_str = std::env::var("MAX_DAILY_LOSS_WEI")
+            .unwrap_or_else(|_| "10000000000000000".to_string()); // 默认 0.01 ETH
+        let max_daily_loss_wei =
+            U256::from_str_radix(&max_daily_loss_str, 10).context("invalid MAX_DAILY_LOSS_WEI")?;
+
+        let journal_path = match std::env::var("JOURNAL_PATH") {
+            Ok(s) => {
+                let t = s.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            }
+            Err(_) => Some("./data/trades.jsonl".to_string()),
+        };
+
+        let metrics_bind_addr = std::env::var("METRICS_BIND_ADDR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let telegram_bot_token = std::env::var("TELEGRAM_BOT_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let telegram_chat_id = std::env::var("TELEGRAM_CHAT_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let alert_webhook_url = std::env::var("ALERT_WEBHOOK_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        Ok(Self {
+            chain_id: base_addresses::CHAIN_ID,
+            http_rpc_url,
+            ws_rpc_url,
+            broadcast_rpc_urls,
+            shadow_mode,
+            min_profit_wei,
+            estimated_gas_units,
+            executor_address,
+            private_key,
+            max_priority_fee_wei,
+            profit_bribe_bps,
+            skip_preflight_sim,
+            enable_intents,
+            uniswapx_api_url,
+            intent_poll_interval_ms,
+            max_daily_loss_wei,
+            journal_path,
+            metrics_bind_addr,
+            telegram_bot_token,
+            telegram_chat_id,
+            alert_webhook_url,
+        })
+    }
+}

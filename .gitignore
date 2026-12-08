@@ -1,0 +1,18 @@
+# Rust
+/engine/target/
+**/*.rs.bk
+Cargo.lock
+
+# Foundry
+/contracts/out/
+/contracts/cache/
+/contracts/broadcast/
+
+# Env & secrets
+.env
+.env.local
+env
+*.key
+
+# macOS
+.DS_Store

@@ -1,0 +1,14 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+solc = "/usr/local/bin/solc"
+evm_version = "cancun"
+offline = true
+optimizer = true
+optimizer_runs = 1000000
+via_ir = true
+
+[fmt]
+line_length = 100
+tab_width = 4

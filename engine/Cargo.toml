@@ -1,0 +1,28 @@
+[package]
+name = "dex-arb-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Low-cost DEX arbitrage engine for Base (Uniswap V2 + V3)"
+
+[dependencies]
+alloy = { version = "1", features = [
+    "contract",
+    "provider-ws",
+    "providers",
+    "pubsub",
+    "reqwest-rustls-tls",
+    "rpc-types",
+    "sol-types",
+    "transport-http",
+    "transport-ws",
+] }
+anyhow = "1"
+dotenvy = "0.15"
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls", "socks", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
