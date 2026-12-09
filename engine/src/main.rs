@@ -21,7 +21,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{base_addresses, AppConfig};
-use crate::dex::{DexPool, DexProtocol};
+use crate::dex::{DexPool, DexProtocol, Pool};
 use crate::exec::executor::{
     ArbExecutorClient, ExecutionOutcome, SignerLane, DEFAULT_BASE_L1_DATA_FEE_WEI,
 };
@@ -43,7 +43,7 @@ use crate::rpc::flashblocks::{
 use crate::rpc::loader::{
     default_base_token_pairs, discover_pools_with_dynamic, fetch_base_l1_data_fee_wei,
     load_pools_snapshot_from_discovered, refresh_aerodrome_cl_fees, refresh_v3_pool_ticks,
-    DynamicDiscoveryConfig,
+    resync_single_pool, DynamicDiscoveryConfig,
 };
 use crate::rpc::store::{PoolStore, PoolUpdateEvent};
 use crate::rpc::subscriber::{
@@ -64,6 +64,8 @@ use crate::strategy::shadow::{IntentShadowTracker, ShadowTracker};
 const V3_TICK_REFRESH_COOLDOWN_SECS: u64 = 30;
 /// Aerodrome Slipstream 动态费率事件驱动即时刷新冷却间隔（秒，约 1 个 Base 区块）
 const AERO_FEE_EVENT_COOLDOWN_SECS: u64 = 2;
+/// 同块 Quoter 偏差触发单池定点状态自愈的最小冷却间隔（秒）
+const POOL_RESYNC_COOLDOWN_SECS: u64 = 15;
 
 /// 后台异步套利核验结果
 enum ArbVerifyOutcome {
@@ -82,6 +84,8 @@ enum ArbVerifyOutcome {
         onchain_net: U256,
         ticks_crossed: u32,
         hop_diffs: String,
+        /// 同块 Quoter 显著偏差（`|diff_bps| >= 10`）的池子列表 `(pool_address, diff_bps)`，供主循环触发单池定点自愈
+        drifted_pools: Vec<(Address, i64)>,
     },
     Error(String),
 }
@@ -103,6 +107,84 @@ struct ArbWorkerMessage {
     quoter_ms: u64,
     total_ms: u64,
     outcome: ArbVerifyOutcome,
+}
+
+/// 后台异步单池定点自愈：当同块 Quoter 核验发现某池偏差 `>= 10bps` 时，立即拉取该池链上最新状态并打印精准字段对比
+fn spawn_pool_state_resync<P>(
+    provider: P,
+    semaphore: Arc<Semaphore>,
+    store: Arc<RwLock<PoolStore>>,
+    pool_address: Address,
+    trigger_diff_bps: i64,
+) -> bool
+where
+    P: Provider + Clone + Send + Sync + 'static,
+{
+    let Ok(permit) = semaphore.try_acquire_owned() else {
+        return false;
+    };
+
+    tokio::spawn(async move {
+        let _permit = permit;
+        let current_opt = {
+            let guard = store.read().await;
+            guard.get(&pool_address).cloned()
+        };
+        let Some(before_pool) = current_opt else {
+            return;
+        };
+
+        match resync_single_pool(&provider, &before_pool).await {
+            Ok((fresh_pool, synced_block)) => {
+                let state_diff = match (&before_pool, &fresh_pool) {
+                    (DexPool::UniswapV3(old), DexPool::UniswapV3(new)) => format!(
+                        "tick:{}->{}, sqrtP:{}->{}, liq:{}->{}, fee:{}->{}",
+                        old.tick,
+                        new.tick,
+                        old.sqrt_price_x96,
+                        new.sqrt_price_x96,
+                        old.liquidity,
+                        new.liquidity,
+                        old.fee_pips,
+                        new.fee_pips
+                    ),
+                    (DexPool::UniswapV2(old), DexPool::UniswapV2(new)) => format!(
+                        "r0:{}->{}, r1:{}->{}, fee_bps:{}->{}",
+                        old.reserve0,
+                        new.reserve0,
+                        old.reserve1,
+                        new.reserve1,
+                        old.fee_bps,
+                        new.fee_bps
+                    ),
+                    _ => "protocol-mismatch".to_string(),
+                };
+                let protocol = fresh_pool.protocol();
+                {
+                    let mut guard = store.write().await;
+                    guard.update_pool_from_resync(fresh_pool, synced_block);
+                }
+                info!(
+                    ?protocol,
+                    pool = %pool_address,
+                    trigger_diff_bps,
+                    synced_block,
+                    diff = %state_diff,
+                    "[POOL SELF-HEAL] Resynced drifted pool state from chain"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    pool = %pool_address,
+                    trigger_diff_bps,
+                    error = %e,
+                    "[POOL SELF-HEAL] Failed to resync drifted pool state"
+                );
+            }
+        }
+    });
+
+    true
 }
 
 /// 后台异步热补拉指定 V3 / Aerodrome Slipstream / Uniswap V4 池的周边 Tick 与安全边界（0 阻塞主事件循环）
@@ -376,6 +458,7 @@ where
                         onchain_net: U256::ZERO,
                         ticks_crossed: 0,
                         hop_diffs: "fast-path".to_string(),
+                        drifted_pools: Vec::new(),
                     },
                     Err(e) => {
                         error!(error = %e, "Arbitrage execution error");
@@ -533,14 +616,23 @@ where
                     hop_diffs: format_hop_diffs(&v.hop_diffs),
                 }
             }
-            Ok(v) => ArbVerifyOutcome::Rejected {
-                verified_block: v.verified_block,
-                onchain_out: v.expected_out,
-                onchain_gross: v.gross_profit_wei,
-                onchain_net: v.net_profit_wei,
-                ticks_crossed: v.total_ticks_crossed,
-                hop_diffs: format_hop_diffs(&v.hop_diffs),
-            },
+            Ok(v) => {
+                let drifted_pools: Vec<(Address, i64)> = v
+                    .hop_diffs
+                    .iter()
+                    .filter(|d| d.diff_bps.abs() >= 10)
+                    .map(|d| (d.pool_address, d.diff_bps))
+                    .collect();
+                ArbVerifyOutcome::Rejected {
+                    verified_block: v.verified_block,
+                    onchain_out: v.expected_out,
+                    onchain_gross: v.gross_profit_wei,
+                    onchain_net: v.net_profit_wei,
+                    ticks_crossed: v.total_ticks_crossed,
+                    hop_diffs: format_hop_diffs(&v.hop_diffs),
+                    drifted_pools,
+                }
+            }
             Err(e) => ArbVerifyOutcome::Error(e.to_string()),
         };
 
@@ -717,6 +809,7 @@ fn spawn_batch_arb_exec(
                 onchain_net: U256::ZERO,
                 ticks_crossed: 0,
                 hop_diffs: "batch-fast-path".to_string(),
+                drifted_pools: Vec::new(),
             },
             Err(e) => {
                 error!(error = %e, "Batch arbitrage execution error");
@@ -2200,9 +2293,11 @@ async fn main() -> Result<()> {
     let intent_sem = Arc::new(Semaphore::new(4));
     let tick_refresh_sem = Arc::new(Semaphore::new(2));
     let aero_fee_sem = Arc::new(Semaphore::new(2));
+    let pool_resync_sem = Arc::new(Semaphore::new(2));
     let mut in_flight_pools: HashMap<Address, InFlightPoolLock> = HashMap::new();
     let mut tick_refresh_cooldown: HashMap<Address, Instant> = HashMap::new();
     let mut aero_fee_cooldown: HashMap<Address, Instant> = HashMap::new();
+    let mut pool_resync_cooldown: HashMap<Address, Instant> = HashMap::new();
     let mut latest_seen_block: u64 = 0;
 
     let shutdown_signal = async {
@@ -2738,6 +2833,7 @@ async fn main() -> Result<()> {
                         onchain_net,
                         ticks_crossed,
                         hop_diffs,
+                        drifted_pools,
                     } => {
                         let block_lag = msg
                             .event_block
@@ -2762,6 +2858,29 @@ async fn main() -> Result<()> {
                             route = %msg.route_desc,
                             "[QUOTER REJECTED] Offline estimate optimistic (ticks crossed or price moved)"
                         );
+                        // 若同块核验（block_lag=0）仍出现单池 >= 10bps 漂移，立刻触发单池定点自愈并输出精准字段对比
+                        if block_lag == Some(0) {
+                            for (pool_addr, diff_bps) in drifted_pools {
+                                let cooled_down = pool_resync_cooldown
+                                    .get(&pool_addr)
+                                    .map(|t| {
+                                        t.elapsed()
+                                            >= Duration::from_secs(POOL_RESYNC_COOLDOWN_SECS)
+                                    })
+                                    .unwrap_or(true);
+                                if cooled_down
+                                    && spawn_pool_state_resync(
+                                        http_provider.clone(),
+                                        Arc::clone(&pool_resync_sem),
+                                        Arc::clone(&store),
+                                        pool_addr,
+                                        diff_bps,
+                                    )
+                                {
+                                    pool_resync_cooldown.insert(pool_addr, Instant::now());
+                                }
+                            }
+                        }
                     }
                     ArbVerifyOutcome::Error(err) => {
                         warn!(

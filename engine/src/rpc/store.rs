@@ -27,7 +27,7 @@ pub struct PoolUpdateEvent {
     pub received_at: Instant,
 }
 
-/// 本地内存池子状态仓（低延迟读写，无需反复查链；内置 Reorg 脏池隔离、V4 PoolId 索引与快照克隆）
+/// 本地内存池子状态仓（低延迟读写，无需反复查链；内置 Reorg 脏池隔离、V4 PoolId 索引、多路 WS 单调水位保护与快照克隆）
 #[derive(Debug, Default, Clone)]
 pub struct PoolStore {
     pools: HashMap<Address, DexPool>,
@@ -35,6 +35,10 @@ pub struct PoolStore {
     v4_pool_id_to_addr: HashMap<B256, Address>,
     /// 遭遇链重组（`log.removed == true`）但尚未完成 Multicall3 全量重同步的脏池集合
     dirty_pools: HashSet<Address>,
+    /// 当前全量快照锚定的区块号（非 Reorg 日志若 `block_number <= snapshot_block` 一律拒收，防多路 WS 倒灌）
+    snapshot_block: u64,
+    /// 每个池子已应用的最新 `(block_number, log_index)` 水位（防 `EXTRA_WS_RPCS` 慢节点乱序覆盖新状态）
+    last_applied_pos: HashMap<Address, (u64, u64)>,
 }
 
 impl PoolStore {
@@ -43,6 +47,63 @@ impl PoolStore {
             pools: HashMap::new(),
             v4_pool_id_to_addr: HashMap::new(),
             dirty_pools: HashSet::new(),
+            snapshot_block: 0,
+            last_applied_pos: HashMap::new(),
+        }
+    }
+
+    pub fn set_snapshot_block(&mut self, block: u64) {
+        self.snapshot_block = block;
+        self.last_applied_pos.retain(|_, (bn, _)| *bn > block);
+    }
+
+    pub fn snapshot_block(&self) -> u64 {
+        self.snapshot_block
+    }
+
+    /// 单池定点自愈回写：用链上最新块高精确状态覆盖本地漂移池，并推进水位防止旧块日志回滚覆盖
+    pub fn update_pool_from_resync(&mut self, pool: DexPool, synced_block: u64) {
+        let addr = pool.address();
+        self.upsert(pool);
+        if synced_block > 0 {
+            let entry = self.last_applied_pos.entry(addr).or_insert((0, 0));
+            if (synced_block, u64::MAX) > *entry {
+                *entry = (synced_block, u64::MAX);
+            }
+        }
+    }
+
+    fn is_stale_for_pool(&self, pool_addr: &Address, log: &Log) -> bool {
+        let Some(bn) = log.block_number else {
+            return false;
+        };
+        if self.snapshot_block > 0 && bn <= self.snapshot_block {
+            return true;
+        }
+        if let Some(&(prev_bn, prev_li)) = self.last_applied_pos.get(pool_addr) {
+            if bn < prev_bn {
+                return true;
+            }
+            if bn == prev_bn {
+                if let Some(li) = log.log_index {
+                    if li <= prev_li {
+                        return true;
+                    }
+                } else if prev_li == u64::MAX {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn record_applied_pos(&mut self, pool_addr: Address, log: &Log) {
+        if let Some(bn) = log.block_number {
+            let li = log.log_index.unwrap_or(0);
+            let entry = self.last_applied_pos.entry(pool_addr).or_insert((0, 0));
+            if (bn, li) > *entry {
+                *entry = (bn, li);
+            }
         }
     }
 
@@ -86,6 +147,8 @@ impl PoolStore {
         self.v4_pool_id_to_addr
             .retain(|_, addr| self.pools.contains_key(addr));
         self.dirty_pools.retain(|addr| self.pools.contains_key(addr));
+        self.last_applied_pos
+            .retain(|addr, _| self.pools.contains_key(addr));
     }
 
     pub fn is_dirty(&self, address: &Address) -> bool {
@@ -141,6 +204,9 @@ impl PoolStore {
         {
             let pool_id = *log.topics().get(1)?;
             let pool_addr = self.v4_pool_id_to_addr.get(&pool_id).copied()?;
+            if !log.removed && self.is_stale_for_pool(&pool_addr, log) {
+                return None;
+            }
             let pool = self.pools.get_mut(&pool_addr)?;
 
             if log.removed {
@@ -177,6 +243,7 @@ impl PoolStore {
                 });
             }
 
+            let mut applied_v4 = false;
             if let DexPool::UniswapV3(v3) = pool {
                 if *topic0 == IUniswapV4PoolManager::Swap::SIGNATURE_HASH {
                     let decoded = IUniswapV4PoolManager::Swap::decode_log(&log.inner).ok()?;
@@ -189,16 +256,7 @@ impl PoolStore {
                     if fee_u32 < 1_000_000 {
                         v3.fee_pips = fee_u32;
                     }
-                    return Some(PoolUpdateEvent {
-                        pool_address: pool_addr,
-                        protocol: DexProtocol::UniswapV4,
-                        block_number: log.block_number,
-                        tx_hash: log.transaction_hash,
-                        is_reorg: false,
-                        flush_immediately: false,
-                        is_flashblock: false,
-                        received_at,
-                    });
+                    applied_v4 = true;
                 } else if *topic0 == IUniswapV4PoolManager::ModifyLiquidity::SIGNATURE_HASH {
                     let decoded =
                         IUniswapV4PoolManager::ModifyLiquidity::decode_log(&log.inner).ok()?;
@@ -213,22 +271,29 @@ impl PoolStore {
                             v3.apply_burn(tl, tu, abs_liq);
                         }
                     }
-                    return Some(PoolUpdateEvent {
-                        pool_address: pool_addr,
-                        protocol: DexProtocol::UniswapV4,
-                        block_number: log.block_number,
-                        tx_hash: log.transaction_hash,
-                        is_reorg: false,
-                        flush_immediately: false,
-                        is_flashblock: false,
-                        received_at,
-                    });
+                    applied_v4 = true;
                 }
+            }
+            if applied_v4 {
+                self.record_applied_pos(pool_addr, log);
+                return Some(PoolUpdateEvent {
+                    pool_address: pool_addr,
+                    protocol: DexProtocol::UniswapV4,
+                    block_number: log.block_number,
+                    tx_hash: log.transaction_hash,
+                    is_reorg: false,
+                    flush_immediately: false,
+                    is_flashblock: false,
+                    received_at,
+                });
             }
             return None;
         }
 
         let pool_addr = raw_addr;
+        if !log.removed && self.is_stale_for_pool(&pool_addr, log) {
+            return None;
+        }
         let pool = self.pools.get_mut(&pool_addr)?;
 
         if log.removed {
@@ -266,7 +331,7 @@ impl PoolStore {
             });
         }
 
-        match pool {
+        let ev = match pool {
             DexPool::UniswapV2(v2) if *topic0 == IUniswapV2Pair::Sync::SIGNATURE_HASH => {
                 let decoded = IUniswapV2Pair::Sync::decode_log_data(log.data()).ok()?;
                 v2.update_reserves(U256::from(decoded.reserve0), U256::from(decoded.reserve1));
@@ -368,7 +433,11 @@ impl PoolStore {
                 })
             }
             _ => None,
+        };
+        if ev.is_some() {
+            self.record_applied_pos(pool_addr, log);
         }
+        ev
     }
 }
 
@@ -697,6 +766,88 @@ mod tests {
             assert_eq!(p.liquidity, 30_000u128);
             assert_eq!(p.ticks.get(&0), Some(&5_000i128));
             assert_eq!(p.ticks.get(&100), Some(&-5_000i128));
+        }
+    }
+
+    #[test]
+    fn test_apply_log_ignores_stale_and_out_of_order_logs() {
+        let pool_addr = address!("9999999999999999999999999999999999999999");
+        let mut store = PoolStore::new();
+        store.upsert(DexPool::UniswapV3(UniV3Pool::new(
+            pool_addr,
+            WETH,
+            USDC,
+            10_000,
+            200,
+            get_sqrt_ratio_at_tick(100).unwrap(),
+            100,
+            1_000_000u128,
+        )));
+        store.set_snapshot_block(500);
+
+        let make_swap = |blk: u64, li: u64, tick: i32, liq: u128| {
+            let sp = get_sqrt_ratio_at_tick(tick).unwrap();
+            let ev = IUniswapV3Pool::Swap {
+                sender: Address::ZERO,
+                recipient: Address::ZERO,
+                amount0: I256::ZERO,
+                amount1: I256::ZERO,
+                sqrtPriceX96: U160::from(sp),
+                liquidity: liq,
+                tick: I24::try_from(tick).unwrap(),
+            };
+            Log {
+                inner: alloy::primitives::Log::new_unchecked(
+                    pool_addr,
+                    vec![
+                        IUniswapV3Pool::Swap::SIGNATURE_HASH,
+                        Address::ZERO.into_word(),
+                        Address::ZERO.into_word(),
+                    ],
+                    ev.encode_data().into(),
+                ),
+                block_hash: None,
+                block_number: Some(blk),
+                block_timestamp: None,
+                transaction_hash: None,
+                transaction_index: None,
+                log_index: Some(li),
+                removed: false,
+            }
+        };
+
+        // 1. <= snapshot_block(500) 的慢 WS 日志必须被拦截
+        assert!(store.apply_log(&make_swap(500, 10, 50, 999)).is_none());
+        assert!(store.apply_log(&make_swap(499, 99, 50, 999)).is_none());
+
+        // 2. 块 501 log_index=20 正常应用
+        assert!(store.apply_log(&make_swap(501, 20, 120, 2_000_000)).is_some());
+
+        // 3. 慢节点随后推来同块更早 log_index=5 或更旧块，不得覆盖新状态
+        assert!(store.apply_log(&make_swap(501, 5, 90, 500_000)).is_none());
+        assert!(store.apply_log(&make_swap(501, 20, 90, 500_000)).is_none());
+        if let Some(DexPool::UniswapV3(v3)) = store.get(&pool_addr) {
+            assert_eq!(v3.tick, 120);
+            assert_eq!(v3.liquidity, 2_000_000);
+        }
+
+        // 4. 定点自愈到块 502 后，块 502 任意旧日志均不可倒灌，块 503 正常更新
+        let synced = DexPool::UniswapV3(UniV3Pool::new(
+            pool_addr,
+            WETH,
+            USDC,
+            10_000,
+            200,
+            get_sqrt_ratio_at_tick(150).unwrap(),
+            150,
+            3_000_000u128,
+        ));
+        store.update_pool_from_resync(synced, 502);
+        assert!(store.apply_log(&make_swap(502, 999, 111, 111)).is_none());
+        assert!(store.apply_log(&make_swap(503, 1, 160, 3_500_000)).is_some());
+        if let Some(DexPool::UniswapV3(v3)) = store.get(&pool_addr) {
+            assert_eq!(v3.tick, 160);
+            assert_eq!(v3.liquidity, 3_500_000);
         }
     }
 }

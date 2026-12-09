@@ -1268,6 +1268,8 @@ pub async fn load_pools_snapshot_from_discovered<P: Provider + Clone>(
             batch_load_v3_ticks_multicall(provider, &mut store, &v3_tick_targets, pin_block).await;
     }
 
+    store.set_snapshot_block(snapshot_block);
+
     info!(
         snapshot_block,
         total_pools = store.len(),
@@ -1635,6 +1637,191 @@ pub async fn refresh_v3_pool_ticks<P: Provider + Clone>(
     }
 
     Ok((fresh_ticks, bounds))
+}
+
+/// 当同块 Quoter 复核发现单池状态与链上出现显著漂移时，按最新块高定点拉取该池实时状态（`slot0/liquidity/reserves/fee` + V3 Tick），
+/// 实现单池秒级自愈并杜绝因多路 WS 乱序或节点偶发丢包导致的持续假信号。
+pub async fn resync_single_pool<P: Provider + Clone>(
+    provider: &P,
+    current: &DexPool,
+) -> Result<(DexPool, u64)> {
+    let synced_block = provider.get_block_number().await?;
+    let pin_block = Some(BlockId::number(synced_block));
+    let mut fresh = current.clone();
+
+    match &mut fresh {
+        DexPool::UniswapV2(v2) => match v2.protocol {
+            DexProtocol::UniswapV2 => {
+                let calls = vec![mc_call(
+                    v2.address,
+                    IUniswapV2Pair::getReservesCall {}.abi_encode(),
+                )];
+                let res = multicall3_aggregate_at_block(provider, calls, pin_block).await?;
+                if res.len() == 1 && res[0].success {
+                    let r = IUniswapV2Pair::getReservesCall::abi_decode_returns(&res[0].returnData)?;
+                    v2.update_reserves(U256::from(r.reserve0), U256::from(r.reserve1));
+                } else {
+                    anyhow::bail!("UniV2 getReserves resync failed for {:?}", v2.address);
+                }
+            }
+            DexProtocol::AerodromeV2 | DexProtocol::AerodromeStable => {
+                let calls = vec![
+                    mc_call(v2.address, IAerodromeV2Pool::metadataCall {}.abi_encode()),
+                    mc_call(
+                        AERODROME_V2_FACTORY,
+                        IAerodromeV2Factory::getFeeCall {
+                            pool: v2.address,
+                            stable: v2.stable,
+                        }
+                        .abi_encode(),
+                    ),
+                ];
+                let res = multicall3_aggregate_at_block(provider, calls, pin_block).await?;
+                if res.len() == 2 && res[0].success {
+                    let meta =
+                        IAerodromeV2Pool::metadataCall::abi_decode_returns(&res[0].returnData)?;
+                    v2.update_reserves(meta.r0, meta.r1);
+                    if res[1].success {
+                        if let Ok(raw_fee) =
+                            IAerodromeV2Factory::getFeeCall::abi_decode_returns(&res[1].returnData)
+                        {
+                            if let Ok(fb) = u32::try_from(raw_fee) {
+                                if fb < 10_000 {
+                                    v2.fee_bps = fb;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    anyhow::bail!("AerodromeV2 metadata resync failed for {:?}", v2.address);
+                }
+            }
+            _ => {}
+        },
+        DexPool::UniswapV3(v3) => {
+            match v3.protocol {
+                DexProtocol::UniswapV3 | DexProtocol::SushiV3 => {
+                    let calls = vec![
+                        mc_call(v3.address, IUniswapV3Pool::slot0Call {}.abi_encode()),
+                        mc_call(v3.address, IUniswapV3Pool::liquidityCall {}.abi_encode()),
+                    ];
+                    let res = multicall3_aggregate_at_block(provider, calls, pin_block).await?;
+                    if res.len() == 2 && res[0].success && res[1].success {
+                        let s0 = IUniswapV3Pool::slot0Call::abi_decode_returns(&res[0].returnData)?;
+                        let liq =
+                            IUniswapV3Pool::liquidityCall::abi_decode_returns(&res[1].returnData)?;
+                        v3.update_from_swap(U256::from(s0.sqrtPriceX96), liq, s0.tick.as_i32());
+                    } else {
+                        anyhow::bail!("UniV3 slot0/liquidity resync failed for {:?}", v3.address);
+                    }
+                }
+                DexProtocol::PancakeV3 => {
+                    let calls = vec![
+                        mc_call(v3.address, IPancakeV3Pool::slot0Call {}.abi_encode()),
+                        mc_call(v3.address, IPancakeV3Pool::liquidityCall {}.abi_encode()),
+                    ];
+                    let res = multicall3_aggregate_at_block(provider, calls, pin_block).await?;
+                    if res.len() == 2 && res[0].success && res[1].success {
+                        let s0 =
+                            IPancakeV3Pool::slot0Call::abi_decode_returns(&res[0].returnData)?;
+                        let liq =
+                            IPancakeV3Pool::liquidityCall::abi_decode_returns(&res[1].returnData)?;
+                        v3.update_from_swap(U256::from(s0.sqrtPriceX96), liq, s0.tick.as_i32());
+                    } else {
+                        anyhow::bail!(
+                            "PancakeV3 slot0/liquidity resync failed for {:?}",
+                            v3.address
+                        );
+                    }
+                }
+                DexProtocol::AerodromeSlipstream => {
+                    let calls = vec![
+                        mc_call(v3.address, IAerodromeCLPool::slot0Call {}.abi_encode()),
+                        mc_call(v3.address, IAerodromeCLPool::liquidityCall {}.abi_encode()),
+                        mc_call(
+                            AERODROME_CL_FACTORY,
+                            IAerodromeCLFactory::getSwapFeeCall { pool: v3.address }.abi_encode(),
+                        ),
+                    ];
+                    let res = multicall3_aggregate_at_block(provider, calls, pin_block).await?;
+                    if res.len() == 3 && res[0].success && res[1].success {
+                        let s0 =
+                            IAerodromeCLPool::slot0Call::abi_decode_returns(&res[0].returnData)?;
+                        let liq = IAerodromeCLPool::liquidityCall::abi_decode_returns(
+                            &res[1].returnData,
+                        )?;
+                        v3.update_from_swap(U256::from(s0.sqrtPriceX96), liq, s0.tick.as_i32());
+                        if res[2].success {
+                            if let Ok(fee) =
+                                IAerodromeCLFactory::getSwapFeeCall::abi_decode_returns(
+                                    &res[2].returnData,
+                                )
+                            {
+                                let f = fee.to::<u32>();
+                                if f < 1_000_000 {
+                                    v3.fee_pips = f;
+                                }
+                            }
+                        }
+                    } else {
+                        anyhow::bail!(
+                            "AeroCL slot0/liquidity resync failed for {:?}",
+                            v3.address
+                        );
+                    }
+                }
+                DexProtocol::UniswapV4 => {
+                    let Some(pool_id) = v3.v4_pool_id else {
+                        anyhow::bail!("missing v4_pool_id for {:?}", v3.address);
+                    };
+                    let calls = vec![
+                        mc_call(
+                            UNISWAP_V4_STATE_VIEW,
+                            IUniswapV4StateView::getSlot0Call { poolId: pool_id }.abi_encode(),
+                        ),
+                        mc_call(
+                            UNISWAP_V4_STATE_VIEW,
+                            IUniswapV4StateView::getLiquidityCall { poolId: pool_id }.abi_encode(),
+                        ),
+                    ];
+                    let res = multicall3_aggregate_at_block(provider, calls, pin_block).await?;
+                    if res.len() == 2 && res[0].success && res[1].success {
+                        let s0 = IUniswapV4StateView::getSlot0Call::abi_decode_returns(
+                            &res[0].returnData,
+                        )?;
+                        let liq = IUniswapV4StateView::getLiquidityCall::abi_decode_returns(
+                            &res[1].returnData,
+                        )?;
+                        v3.update_from_swap(U256::from(s0.sqrtPriceX96), liq, s0.tick.as_i32());
+                        let f = s0.lpFee.to::<u32>();
+                        if f < 1_000_000 {
+                            v3.fee_pips = f;
+                        }
+                    } else {
+                        anyhow::bail!("UniV4 getSlot0/getLiquidity resync failed for {:?}", v3.address);
+                    }
+                }
+                _ => {}
+            }
+
+            if v3.tick_spacing > 0 {
+                if let Ok((fresh_ticks, bounds)) = refresh_v3_pool_ticks(
+                    provider,
+                    v3.protocol,
+                    v3.address,
+                    v3.v4_pool_id,
+                    v3.tick_spacing,
+                    v3.tick,
+                )
+                .await
+                {
+                    v3.apply_refreshed_ticks_at(fresh_ticks, bounds, v3.tick);
+                }
+            }
+        }
+    }
+
+    Ok((fresh, synced_block))
 }
 
 /// 根据多 word `tickBitmap` 结果筛选目标 Tick 并计算连续已覆盖的精确安全边界（供 UniV3 与 AeroCL 共用）。
