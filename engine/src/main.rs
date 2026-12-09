@@ -55,7 +55,8 @@ use crate::rpc::verifier::{
 use crate::sim::{fetch_accounts_from_rpc, fetch_block_prestate_diff, HotMemDb};
 use crate::strategy::graph::ArbGraph;
 use crate::strategy::optimizer::{
-    format_eth, optimize_cycle, select_non_overlapping_top_k, ArbOpportunity, SpotRateTable,
+    format_eth, format_token_amount, optimize_cycle, select_non_overlapping_top_k, ArbOpportunity,
+    SpotRateTable,
 };
 use crate::strategy::shadow::{IntentShadowTracker, ShadowTracker};
 
@@ -87,6 +88,7 @@ enum ArbVerifyOutcome {
 
 /// 后台异步套利核验 Worker 回传消息（主循环用于释放防抖锁与更新统计）
 struct ArbWorkerMessage {
+    base_token: Address,
     route_key: Vec<Address>,
     /// 若实盘已发单并移交 `TxTracker` 等待上链终态，则此处为 `false`（由 Tracker 终态后再释放池子在途锁）
     release_pools_now: bool,
@@ -386,6 +388,7 @@ where
 
                 let _ = worker_tx
                     .send(ArbWorkerMessage {
+                        base_token: opp.base_token,
                         route_key,
                         release_pools_now,
                         route_desc,
@@ -543,6 +546,7 @@ where
 
         let _ = worker_tx
             .send(ArbWorkerMessage {
+                base_token: opp.base_token,
                 route_key,
                 release_pools_now,
                 route_desc,
@@ -725,6 +729,10 @@ fn spawn_batch_arb_exec(
 
         let _ = worker_tx
             .send(ArbWorkerMessage {
+                base_token: opps
+                    .first()
+                    .map(|o| o.base_token)
+                    .unwrap_or(base_addresses::WETH),
                 route_key,
                 release_pools_now,
                 route_desc,
@@ -1646,6 +1654,59 @@ async fn main() -> Result<()> {
     let store = Arc::new(RwLock::new(initial_store));
     let arb_graph = Arc::new(RwLock::new(Arc::new(initial_graph)));
 
+    // 2.5 若启动 Phase 3 有极少数 V3/V4 池因分片超时未完成 Tick 加载，立即后台温和补齐，零阻塞主循环
+    {
+        let pending_v3: Vec<(DexProtocol, Address, Option<B256>, i32, i32)> = {
+            let guard = store.read().await;
+            guard
+                .all_pools()
+                .filter_map(|p| match p {
+                    DexPool::UniswapV3(v3) if v3.ticks_uninitialized && v3.tick_spacing > 0 => {
+                        Some((
+                            v3.protocol,
+                            v3.address,
+                            v3.v4_pool_id,
+                            v3.tick_spacing,
+                            v3.tick,
+                        ))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        if !pending_v3.is_empty() {
+            warn!(
+                pending_count = pending_v3.len(),
+                "[V3 TICK SELF-HEAL] Spawning background hydration for V3/V4 pools missed during startup Phase 3"
+            );
+            let heal_provider = http_provider.clone();
+            let heal_store = Arc::clone(&store);
+            tokio::spawn(async move {
+                for (proto, addr, v4_id, ts, cur_tick) in pending_v3 {
+                    match refresh_v3_pool_ticks(&heal_provider, proto, addr, v4_id, ts, cur_tick)
+                        .await
+                    {
+                        Ok((fresh_ticks, bounds)) => {
+                            let mut guard = heal_store.write().await;
+                            if let Some(DexPool::UniswapV3(v3)) = guard.get_mut(&addr) {
+                                v3.apply_refreshed_ticks_at(fresh_ticks, bounds, cur_tick);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                ?proto,
+                                pool = %addr,
+                                error = %e,
+                                "[V3 TICK SELF-HEAL] Retryable tick hydration failed; will retry on swap activity"
+                            );
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+            });
+        }
+    }
+
     // 3.5 可选启动本地 revm HotMemDb 后台状态预热与块级 prestateTracer StateDiff 同步协程
     if let Some(ref db_arc) = local_revm_db {
         let trace_rpc = cfg
@@ -2246,22 +2307,35 @@ async fn main() -> Result<()> {
                             }
                         }
 
-                        // O(1) f64 边际现货汇率快筛：微秒级淘汰 98%+ 零滑点也亏损的死环路，仅对真正有价差的候选跑精确 U256/U512 寻优
+                        // O(1) f64 边际现货汇率快筛：淘汰全部 <= 1.0 的死环路，并按边际收益率降序仅精算 Top-64 候选，
+                        // 将高波动区块下的 `opt_ms` 从 ~100ms 压降至数毫秒级别。
+                        const MAX_OPTIMIZE_CANDIDATES: usize = 64;
                         let spot_table = SpotRateTable::from_store(&opt_snapshot);
-                        let candidates: Vec<_> = affected
+                        let mut scored: Vec<(f64, _)> = affected
                             .into_iter()
-                            .filter(|cycle| spot_table.could_be_profitable(cycle))
+                            .filter_map(|cycle| {
+                                spot_table
+                                    .spot_edge_ratio(cycle)
+                                    .map(|ratio| (ratio, cycle))
+                            })
                             .collect();
+                        if scored.len() > MAX_OPTIMIZE_CANDIDATES {
+                            scored.sort_by(|a, b| {
+                                b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            scored.truncate(MAX_OPTIMIZE_CANDIDATES);
+                        }
+                        let candidates: Vec<_> = scored.into_iter().map(|(_, c)| c).collect();
 
                         let all_opps: Vec<ArbOpportunity> = if candidates.is_empty() {
                             Vec::new()
-                        } else if candidates.len() >= 128 {
+                        } else if candidates.len() >= 16 {
                             let store_ref: &PoolStore = opt_snapshot.as_ref();
                             let workers = std::thread::available_parallelism()
                                 .map(|n| n.get())
                                 .unwrap_or(4)
                                 .clamp(2, 8);
-                            let chunk_size = candidates.len().div_ceil(workers).max(64);
+                            let chunk_size = candidates.len().div_ceil(workers).max(8);
                             std::thread::scope(|s| {
                                 let handles: Vec<_> = candidates
                                     .chunks(chunk_size)
@@ -2630,9 +2704,9 @@ async fn main() -> Result<()> {
                             opt_ms = msg.opt_ms,
                             quoter_ms = msg.quoter_ms,
                             total_ms = msg.total_ms,
-                            amount_in = %format_eth(msg.amount_in),
-                            offline_out = %format_eth(msg.offline_out),
-                            onchain_out = %format_eth(onchain_out),
+                            amount_in = %format_token_amount(msg.base_token, msg.amount_in),
+                            offline_out = %format_token_amount(msg.base_token, msg.offline_out),
+                            onchain_out = %format_token_amount(msg.base_token, onchain_out),
                             offline_net = %format_eth(msg.offline_net),
                             onchain_gross = %format_eth(onchain_gross),
                             onchain_net = %format_eth(onchain_net),
@@ -2662,9 +2736,9 @@ async fn main() -> Result<()> {
                             opt_ms = msg.opt_ms,
                             quoter_ms = msg.quoter_ms,
                             total_ms = msg.total_ms,
-                            amount_in = %format_eth(msg.amount_in),
-                            offline_out = %format_eth(msg.offline_out),
-                            onchain_out = %format_eth(onchain_out),
+                            amount_in = %format_token_amount(msg.base_token, msg.amount_in),
+                            offline_out = %format_token_amount(msg.base_token, msg.offline_out),
+                            onchain_out = %format_token_amount(msg.base_token, onchain_out),
                             offline_net = %format_eth(msg.offline_net),
                             onchain_gross = %format_eth(onchain_gross),
                             onchain_net = %format_eth(onchain_net),

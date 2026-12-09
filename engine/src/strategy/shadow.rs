@@ -1,7 +1,7 @@
 use alloy::primitives::U256;
 use tracing::{debug, info};
 
-use crate::strategy::optimizer::{format_eth, ArbOpportunity};
+use crate::strategy::optimizer::{format_eth, format_token_amount, ArbOpportunity};
 
 /// Shadow Mode（影子模式）统计追踪器：只记录和统计真实机会，0 Gas 花费
 #[derive(Debug, Default)]
@@ -160,7 +160,7 @@ impl ShadowTracker {
 
             info!(
                 block = ?block_number,
-                amount_in = %format_eth(opp.amount_in),
+                amount_in = %format_token_amount(opp.base_token, opp.amount_in),
                 gross_profit = %format_eth(opp.gross_profit_wei),
                 est_gas = %format_eth(opp.estimated_gas_cost_wei),
                 net_profit = %format_eth(opp.net_profit_wei),

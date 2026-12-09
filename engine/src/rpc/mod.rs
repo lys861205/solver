@@ -34,6 +34,11 @@ pub fn redact_rpc_url(url: &str) -> String {
 /// - 默认禁用系统代理（兼容 TUN 透明代理），如需显式代理可设置 `RPC_PROXY`
 pub fn build_http_rpc_client(rpc_url: &str) -> Result<RpcClient> {
     let url = rpc_url.parse().context("invalid HTTP RPC URL")?;
+    let timeout_secs = std::env::var("HTTP_RPC_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(30)
+        .clamp(5, 120);
     let mut builder = reqwest::Client::builder()
         .http1_only()
         .tcp_nodelay(true)
@@ -41,7 +46,7 @@ pub fn build_http_rpc_client(rpc_url: &str) -> Result<RpcClient> {
         .pool_idle_timeout(Duration::from_secs(90))
         .tls_version_max(reqwest::tls::Version::TLS_1_2)
         .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-        .timeout(Duration::from_secs(15));
+        .timeout(Duration::from_secs(timeout_secs));
 
     if let Ok(proxy_url) = std::env::var("RPC_PROXY") {
         let trimmed = proxy_url.trim();

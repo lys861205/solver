@@ -130,6 +130,8 @@ pub struct UniV3Pool {
     pub tick_bounds: Option<(i32, i32)>,
     /// 上次加载 Tick 窗口时的中心参考 Tick（用于左右两侧独立计算漂移余量，防止非对称窗口死循环刷新）
     pub tick_bounds_anchor: Option<i32>,
+    /// 链上实盘池尚未完成初始周边 Tick 深度加载（`true` 时禁止盲猜跨 Tick 报价，且 `needs_tick_refresh()` 立即返回 `true` 触发自愈）
+    pub ticks_uninitialized: bool,
     /// 仅 Uniswap V4 使用：官方 32 字节 `PoolId`
     pub v4_pool_id: Option<B256>,
     /// 仅 Uniswap V4 使用：完整 `PoolKey`（含真实 `currency0` 原生 ETH 标记与钩子地址）
@@ -161,6 +163,7 @@ impl UniV3Pool {
             ticks: Arc::new(BTreeMap::new()),
             tick_bounds: None,
             tick_bounds_anchor: None,
+            ticks_uninitialized: false,
             v4_pool_id: None,
             v4_key: None,
         }
@@ -192,6 +195,7 @@ impl UniV3Pool {
             ticks: Arc::new(BTreeMap::new()),
             tick_bounds: None,
             tick_bounds_anchor: None,
+            ticks_uninitialized: false,
             v4_pool_id: None,
             v4_key: None,
         }
@@ -220,6 +224,7 @@ impl UniV3Pool {
             ticks: Arc::new(BTreeMap::new()),
             tick_bounds: None,
             tick_bounds_anchor: None,
+            ticks_uninitialized: false,
             v4_pool_id: Some(pool_id),
             v4_key: Some(key),
         }
@@ -260,6 +265,7 @@ impl UniV3Pool {
         if min_tick <= max_tick {
             self.tick_bounds = Some((min_tick, max_tick));
             self.tick_bounds_anchor = Some(anchor_tick.clamp(min_tick, max_tick));
+            self.ticks_uninitialized = false;
         }
     }
 
@@ -285,6 +291,9 @@ impl UniV3Pool {
     /// 左右两侧分别基于刷新锚点到各自边界的独立跨度计算预警余量：
     /// 即使单侧 LP 密集导致边界较近、另一侧稀疏导致边界极远，也不会因为总 `span / 5` 失真而刚刷新完就死循环重刷。
     pub fn needs_tick_refresh(&self) -> bool {
+        if self.ticks_uninitialized {
+            return true;
+        }
         let Some((min_b, max_b)) = self.tick_bounds else {
             return false;
         };
@@ -399,6 +408,9 @@ impl Pool for UniV3Pool {
     }
 
     fn quote_out(&self, token_in: Address, amount_in: U256) -> Result<U256> {
+        if self.ticks_uninitialized {
+            return Ok(U256::ZERO);
+        }
         let zero_for_one = if token_in == self.token0 {
             true
         } else if token_in == self.token1 {
@@ -502,5 +514,44 @@ mod tests {
         // 越过左边界必须触发刷新
         pool.tick = 267_600;
         assert!(pool.needs_tick_refresh());
+    }
+
+    #[test]
+    fn test_uninitialized_v3_ticks_fail_closed_until_hydrated() {
+        let mut pool = UniV3Pool::new(
+            address!("0000000000000000000000000000000000000004"),
+            WETH,
+            USDC,
+            500,
+            10,
+            get_sqrt_ratio_at_tick(0).unwrap(),
+            0,
+            1_000_000_000_000_000_000_000u128,
+        );
+        pool.ticks_uninitialized = true;
+
+        assert!(
+            pool.needs_tick_refresh(),
+            "uninitialized pool must request tick hydration"
+        );
+        let out = pool
+            .quote_out(WETH, U256::from(1_000_000_000_000_000_000u128))
+            .unwrap();
+        assert_eq!(
+            out,
+            U256::ZERO,
+            "uninitialized pool must fail closed and never emit phantom cross-tick output"
+        );
+
+        pool.apply_refreshed_ticks_at(BTreeMap::new(), (-1000, 1000), 0);
+        assert!(!pool.ticks_uninitialized);
+        assert!(!pool.needs_tick_refresh());
+        let hydrated_out = pool
+            .quote_out(WETH, U256::from(1_000_000_000_000_000_000u128))
+            .unwrap();
+        assert!(
+            hydrated_out > U256::ZERO,
+            "hydrated pool must resume normal quoting"
+        );
     }
 }

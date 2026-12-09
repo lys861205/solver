@@ -95,10 +95,10 @@ fn build_bitmap_word_window(center_word: i16, word_radius: i16) -> Vec<i16> {
     words
 }
 
-/// Multicall3 单批子调用上限（兼顾公共 RPC gas limit 与请求体积）
-const MULTICALL_CHUNK_SIZE: usize = 120;
-/// Multicall3 分片最大并发数（把 43s 串行启动压缩到 ~3-5s，同时避免触发公共 RPC 429 限流）
-const MULTICALL_CONCURRENCY: usize = 8;
+/// Multicall3 单批子调用上限（兼顾 Alchemy/公共 RPC gas limit 与单请求延迟，避免大包超时）
+const MULTICALL_CHUNK_SIZE: usize = 60;
+/// Multicall3 分片最大并发数（4 并发兼顾快速启动与避免瞬时打满 Alchemy CU/s 限流）
+const MULTICALL_CONCURRENCY: usize = 4;
 
 /// V2/AeroV2 过滤尘埃池的最低 WETH 储备（0.05 ETH）与最低 6 位稳定币储备（100 USDC/USDbC/EURC）
 const MIN_V2_WETH_RESERVE: u128 = 50_000_000_000_000_000;
@@ -126,7 +126,58 @@ fn is_block_not_ready_err(err: &str) -> bool {
         || lower.contains("beyond current head")
 }
 
-/// 并发分片执行 Multicall3 `aggregate3`，支持锚定单一 `BlockId` 保证跨批状态原子一致并保持结果严格保序
+#[inline]
+fn is_retryable_multicall_err(err: &str) -> bool {
+    if is_block_not_ready_err(err) {
+        return true;
+    }
+    let lower = err.to_lowercase();
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("429")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("compute units")
+        || lower.contains("error sending request")
+        || lower.contains("connection")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+}
+
+async fn execute_multicall_chunk_with_retry<P: Provider>(
+    provider: &P,
+    chunk: Vec<IMulticall3::Call3>,
+    block_id: Option<BlockId>,
+) -> Result<Vec<IMulticall3::Result>> {
+    const RETRY_DELAYS_MS: [u64; 3] = [150, 400, 900];
+    let mc = IMulticall3::new(MULTICALL3, provider);
+    let mut last_err = None;
+    for attempt in 0..=RETRY_DELAYS_MS.len() {
+        let res = match block_id {
+            Some(bid) => mc.aggregate3(chunk.clone()).block(bid).call().await,
+            None => mc.aggregate3(chunk.clone()).call().await,
+        };
+        match res {
+            Ok(out) => return Ok(out),
+            Err(e) => {
+                let err_str = e.to_string();
+                if attempt < RETRY_DELAYS_MS.len() && is_retryable_multicall_err(&err_str) {
+                    tokio::time::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt])).await;
+                    last_err = Some(e);
+                    continue;
+                }
+                return Err(e.into());
+            }
+        }
+    }
+    Err(last_err
+        .map(Into::into)
+        .unwrap_or_else(|| anyhow::anyhow!("multicall3 chunk failed after retries")))
+}
+
+/// 并发分片执行 Multicall3 `aggregate3`，支持锚定单一 `BlockId` 与瞬态超时/429 自动退避重试
 pub async fn multicall3_aggregate_at_block<P: Provider + Clone>(
     provider: &P,
     calls: Vec<IMulticall3::Call3>,
@@ -145,23 +196,7 @@ pub async fn multicall3_aggregate_at_block<P: Provider + Clone>(
     let chunk_results: Vec<Result<Vec<IMulticall3::Result>>> = stream::iter(chunks)
         .map(|chunk| {
             let prov = provider.clone();
-            async move {
-                let mc = IMulticall3::new(MULTICALL3, &prov);
-                let first = match block_id {
-                    Some(bid) => mc.aggregate3(chunk.clone()).block(bid).call().await,
-                    None => mc.aggregate3(chunk.clone()).call().await,
-                };
-                match first {
-                    Ok(res) => Ok(res),
-                    Err(e) if block_id.is_some() && is_block_not_ready_err(&e.to_string()) => {
-                        // 负载均衡 RPC 副本偶发落后 1 块时短暂停顿 150ms 后在同块重试一次
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                        let bid = block_id.unwrap();
-                        mc.aggregate3(chunk).block(bid).call().await.map_err(Into::into)
-                    }
-                    Err(e) => Err(e.into()),
-                }
-            }
+            async move { execute_multicall_chunk_with_retry(&prov, chunk, block_id).await }
         })
         .buffered(MULTICALL_CONCURRENCY)
         .collect()
@@ -172,6 +207,61 @@ pub async fn multicall3_aggregate_at_block<P: Provider + Clone>(
         results.extend(res?);
     }
     Ok(results)
+}
+
+/// 容错分片并发执行 Multicall3 `aggregate3`（供 Phase 3 批量拉取 Tick 使用）：
+/// 每个分片自带 3 次退避重试；若极少数分片仍失败，仅将该分片内子调用标 `success=false`，
+/// 绝不连坐丢弃其余数百个健康池的 Tick 深度。返回 `(合并结果, 失败分片数)`。
+async fn multicall3_aggregate_best_effort_at_block<P: Provider + Clone>(
+    provider: &P,
+    calls: Vec<IMulticall3::Call3>,
+    block_id: Option<BlockId>,
+) -> (Vec<IMulticall3::Result>, usize) {
+    if calls.is_empty() {
+        return (Vec::new(), 0);
+    }
+
+    let chunks: Vec<Vec<IMulticall3::Call3>> = calls
+        .chunks(MULTICALL_CHUNK_SIZE)
+        .map(|c| c.to_vec())
+        .collect();
+
+    let total_len = calls.len();
+    let chunk_results: Vec<(usize, Result<Vec<IMulticall3::Result>>)> = stream::iter(chunks)
+        .map(|chunk| {
+            let prov = provider.clone();
+            let chunk_len = chunk.len();
+            async move {
+                let res = execute_multicall_chunk_with_retry(&prov, chunk, block_id).await;
+                (chunk_len, res)
+            }
+        })
+        .buffered(MULTICALL_CONCURRENCY)
+        .collect()
+        .await;
+
+    let mut results = Vec::with_capacity(total_len);
+    let mut failed_chunks = 0usize;
+    for (chunk_len, res) in chunk_results {
+        match res {
+            Ok(out) => results.extend(out),
+            Err(e) => {
+                failed_chunks += 1;
+                warn!(
+                    chunk_len,
+                    error = %e,
+                    "Best-effort Multicall3 chunk failed after retries (isolating chunk without dropping healthy pools)"
+                );
+                for _ in 0..chunk_len {
+                    results.push(IMulticall3::Result {
+                        success: false,
+                        returnData: Bytes::new(),
+                    });
+                }
+            }
+        }
+    }
+    (results, failed_chunks)
 }
 
 /// 分片并发执行 Multicall3 `aggregate3`（默认最新块）
@@ -752,8 +842,11 @@ pub async fn discover_pools_with_dynamic<P: Provider + Clone>(
         }
     }
 
-    // 2. 纳入动态发现的 Uniswap V4 无 Hook 池
+    // 2. 纳入动态发现的 Uniswap V4 无 Hook 池（严格遵守 max_pools 总上限）
     for key in v4_init_keys {
+        if dynamic_added >= dyn_cfg.max_pools {
+            break;
+        }
         let synth_addr = key.synthetic_address();
         if existing_addrs.insert(synth_addr) {
             discovered.push(DiscoveredPool {
@@ -772,12 +865,15 @@ pub async fn discover_pools_with_dynamic<P: Provider + Clone>(
         }
     }
 
-    // 3. 跨所联动扩展：对每个动态发现的新活跃长尾代币，补全其在全 7 所（含 Uniswap V4）的 WETH/USDC 对应池
-    if !verified_dynamic_tokens.is_empty() {
+    // 3. 跨所联动扩展：对每个动态发现的新活跃长尾代币，补全其在全 7 所（含 Uniswap V4）的 WETH/USDC 对应池（受 max_pools 上限约束）
+    if !verified_dynamic_tokens.is_empty() && dynamic_added < dyn_cfg.max_pools {
         let new_tokens: Vec<Address> = verified_dynamic_tokens.into_iter().take(40).collect();
         let extra_pairs = build_expanded_token_pairs(&[], &new_tokens, &dyn_cfg.token_blacklist);
         if let Ok(cross_dex_pools) = discover_pools(provider, &extra_pairs).await {
             for p in cross_dex_pools {
+                if dynamic_added >= dyn_cfg.max_pools {
+                    break;
+                }
                 if existing_addrs.insert(p.address) {
                     discovered.push(p);
                     dynamic_added += 1;
@@ -974,7 +1070,7 @@ pub async fn load_pools_snapshot_from_discovered<P: Provider + Clone>(
                     };
                     let tick_spacing = ts.as_i32();
                     let cur_tick = s0.tick.as_i32();
-                    let pool = UniV3Pool::new_with_protocol(
+                    let mut pool = UniV3Pool::new_with_protocol(
                         proto,
                         addr,
                         t0,
@@ -987,6 +1083,7 @@ pub async fn load_pools_snapshot_from_discovered<P: Provider + Clone>(
                     );
                     if is_viable_v3_pool(&pool) {
                         if tick_spacing > 0 {
+                            pool.ticks_uninitialized = true;
                             v3_tick_targets.push((addr, proto, tick_spacing, cur_tick, None));
                         }
                         store.upsert(DexPool::UniswapV3(pool));
@@ -1033,7 +1130,7 @@ pub async fn load_pools_snapshot_from_discovered<P: Provider + Clone>(
                     };
                     let tick_spacing = ts.as_i32();
                     let cur_tick = s0.tick.as_i32();
-                    let pool = UniV3Pool::new_aerodrome_cl(
+                    let mut pool = UniV3Pool::new_aerodrome_cl(
                         addr,
                         t0,
                         t1,
@@ -1045,6 +1142,7 @@ pub async fn load_pools_snapshot_from_discovered<P: Provider + Clone>(
                     );
                     if is_viable_v3_pool(&pool) {
                         if tick_spacing > 0 {
+                            pool.ticks_uninitialized = true;
                             v3_tick_targets.push((
                                 addr,
                                 DexProtocol::AerodromeSlipstream,
@@ -1070,7 +1168,7 @@ pub async fn load_pools_snapshot_from_discovered<P: Provider + Clone>(
                     };
                     let tick_spacing = ts.as_i32();
                     let cur_tick = s0.tick.as_i32();
-                    let pool = UniV3Pool::new_with_protocol(
+                    let mut pool = UniV3Pool::new_with_protocol(
                         DexProtocol::PancakeV3,
                         addr,
                         t0,
@@ -1083,6 +1181,7 @@ pub async fn load_pools_snapshot_from_discovered<P: Provider + Clone>(
                     );
                     if is_viable_v3_pool(&pool) {
                         if tick_spacing > 0 {
+                            pool.ticks_uninitialized = true;
                             v3_tick_targets.push((
                                 addr,
                                 DexProtocol::PancakeV3,
@@ -1112,7 +1211,7 @@ pub async fn load_pools_snapshot_from_discovered<P: Provider + Clone>(
                     } else {
                         key.fee
                     };
-                    let pool = UniV3Pool::new_uniswap_v4(
+                    let mut pool = UniV3Pool::new_uniswap_v4(
                         key,
                         eff_fee,
                         U256::from(s0.sqrtPriceX96),
@@ -1122,6 +1221,7 @@ pub async fn load_pools_snapshot_from_discovered<P: Provider + Clone>(
                     if is_viable_v3_pool(&pool) {
                         let pool_id = key.pool_id();
                         if key.tick_spacing > 0 {
+                            pool.ticks_uninitialized = true;
                             v3_tick_targets.push((
                                 pool.address,
                                 DexProtocol::UniswapV4,
@@ -1161,19 +1261,18 @@ pub async fn load_pools_snapshot_from_discovered<P: Provider + Clone>(
         );
     }
 
-    // -------------------- Phase 3: 并发 Multicall3 批量拉取全部 V3/CL/V4 池周边 TickBitmap 与 ticks()（同块锚定） --------------------
+    // -------------------- Phase 3: 容错分片并发 Multicall3 批量拉取全部 V3/CL/V4 池周边 TickBitmap 与 ticks()（同块锚定） --------------------
+    let mut ticks_loaded_pools = 0usize;
     if !v3_tick_targets.is_empty() {
-        if let Err(e) =
-            batch_load_v3_ticks_multicall(provider, &mut store, &v3_tick_targets, pin_block).await
-        {
-            warn!(error = %e, "Batch Multicall3 V3/V4 tick loading partially failed");
-        }
+        ticks_loaded_pools =
+            batch_load_v3_ticks_multicall(provider, &mut store, &v3_tick_targets, pin_block).await;
     }
 
     info!(
         snapshot_block,
         total_pools = store.len(),
         v3_cl_v4_pools = v3_tick_targets.len(),
+        v3_ticks_loaded_pools = ticks_loaded_pools,
         v4_pools = store.v4_pool_ids().len(),
         "Concurrent block-pinned Multicall3 pool snapshot completed (UniV2/V3/V4 + Aerodrome + PancakeV3 + SushiV3)"
     );
@@ -1190,13 +1289,15 @@ pub async fn load_initial_pools<P: Provider + Clone>(
     Ok(store)
 }
 
-/// 通过并发 Multicall3 两阶段批量加载一组 V3/CL/V4 池子的周边 Tick 深度与安全边界（支持块高锚定）
+/// 通过容错并发 Multicall3 两阶段批量加载一组 V3/CL/V4 池子的周边 Tick 深度与安全边界（支持块高锚定）。
+/// 单个分片超时/失败仅隔离对应池（保留 `ticks_uninitialized = true` 待后台自愈），绝不连坐清空其余健康池。
+/// 返回成功完成完整 Tick 加载的池子数量。
 async fn batch_load_v3_ticks_multicall<P: Provider + Clone>(
     provider: &P,
     store: &mut PoolStore,
     targets: &[(Address, DexProtocol, i32, i32, Option<B256>)],
     block_id: Option<BlockId>,
-) -> Result<()> {
+) -> usize {
     // Stage 3a: 按 tick_spacing 动态扫描周边 3~5 个 tickBitmap word
     let mut bitmap_calls = Vec::with_capacity(targets.len() * 3);
     let mut bitmap_meta = Vec::with_capacity(targets.len());
@@ -1240,9 +1341,10 @@ async fn batch_load_v3_ticks_multicall<P: Provider + Clone>(
         ));
     }
 
-    let bitmap_results = multicall3_aggregate_at_block(provider, bitmap_calls, block_id).await?;
+    let (bitmap_results, bm_failed_chunks) =
+        multicall3_aggregate_best_effort_at_block(provider, bitmap_calls, block_id).await;
 
-    // Stage 3b: 解码全部 bitmap 并合并所有 ticks(int24) / StateView.getTickInfo 查询进下一批并发 Multicall3
+    // Stage 3b: 解码全部 bitmap 并合并所有 ticks(int24) / StateView.getTickInfo 查询进下一批容错并发 Multicall3
     let mut tick_calls: Vec<IMulticall3::Call3> = Vec::new();
     let mut pool_tick_spans: Vec<(Address, DexProtocol, i32, (i32, i32), Vec<i32>, usize)> =
         Vec::new();
@@ -1279,13 +1381,16 @@ async fn batch_load_v3_ticks_multicall<P: Provider + Clone>(
             }
         }
 
-        let (target_ticks, bounds) = select_nearby_ticks_and_bounds(
+        let (target_ticks, Some(bounds)) = select_nearby_ticks_and_bounds(
             bitmaps,
             center_word,
             tick_spacing,
             current_tick,
             max_per_side,
-        );
+        ) else {
+            // center_word 读取失败：保持 ticks_uninitialized = true，绝不写入虚假边界
+            continue;
+        };
 
         let span_start = tick_calls.len();
         let mut valid_ticks = Vec::with_capacity(target_ticks.len());
@@ -1316,14 +1421,18 @@ async fn batch_load_v3_ticks_multicall<P: Provider + Clone>(
         pool_tick_spans.push((addr, proto, current_tick, bounds, valid_ticks, span_start));
     }
 
-    let tick_results = multicall3_aggregate_at_block(provider, tick_calls, block_id).await?;
+    let (tick_results, tick_failed_chunks) =
+        multicall3_aggregate_best_effort_at_block(provider, tick_calls, block_id).await;
 
+    let mut loaded_pools = 0usize;
     for (addr, proto, current_tick, bounds, valid_ticks, span_start) in pool_tick_spans {
         let mut fresh_ticks = BTreeMap::new();
+        let mut all_ticks_ok = true;
         for (idx, &t) in valid_ticks.iter().enumerate() {
             let r = &tick_results[span_start + idx];
             if !r.success {
-                continue;
+                all_ticks_ok = false;
+                break;
             }
             let liq_net_opt = match proto {
                 DexProtocol::UniswapV4 => {
@@ -1349,12 +1458,26 @@ async fn batch_load_v3_ticks_multicall<P: Provider + Clone>(
                 }
             }
         }
-        if let Some(DexPool::UniswapV3(v3)) = store.get_mut(&addr) {
-            v3.apply_refreshed_ticks_at(fresh_ticks, bounds, current_tick);
+        // 仅当该池所有目标 Tick 全部拉取成功时才解锁参与报价，杜绝漏掉单个关键 Tick 造成假利润
+        if all_ticks_ok {
+            if let Some(DexPool::UniswapV3(v3)) = store.get_mut(&addr) {
+                v3.apply_refreshed_ticks_at(fresh_ticks, bounds, current_tick);
+                loaded_pools += 1;
+            }
         }
     }
 
-    Ok(())
+    if bm_failed_chunks > 0 || tick_failed_chunks > 0 || loaded_pools < targets.len() {
+        warn!(
+            loaded_pools,
+            total_v3_pools = targets.len(),
+            bm_failed_chunks,
+            tick_failed_chunks,
+            "Phase 3 V3/V4 tick loading completed with partial isolation (unloaded pools stay muted until background hot-reload)"
+        );
+    }
+
+    loaded_pools
 }
 
 /// 从单个 `tickBitmap` word（256 位）中解码出所有已初始化的 Tick 索引
@@ -1437,13 +1560,15 @@ pub async fn refresh_v3_pool_ticks<P: Provider + Clone>(
         }
     }
 
-    let (target_ticks, bounds) = select_nearby_ticks_and_bounds(
+    let (target_ticks, Some(bounds)) = select_nearby_ticks_and_bounds(
         bitmaps,
         center_word,
         tick_spacing,
         current_tick,
         max_per_side,
-    );
+    ) else {
+        anyhow::bail!("center tickBitmap word {} failed for pool {:?}", center_word, pool_address);
+    };
 
     let mut valid_ticks = Vec::with_capacity(target_ticks.len());
     let mut tick_calls = Vec::with_capacity(target_ticks.len());
@@ -1482,7 +1607,7 @@ pub async fn refresh_v3_pool_ticks<P: Provider + Clone>(
     let mut fresh_ticks = BTreeMap::new();
     for (&t, r) in valid_ticks.iter().zip(tick_res.iter()) {
         if !r.success {
-            continue;
+            anyhow::bail!("ticks({}) subcall failed for pool {:?}", t, pool_address);
         }
         let liq_net_opt = match protocol {
             DexProtocol::UniswapV4 => {
@@ -1512,14 +1637,15 @@ pub async fn refresh_v3_pool_ticks<P: Provider + Clone>(
     Ok((fresh_ticks, bounds))
 }
 
-/// 根据多 word `tickBitmap` 结果筛选目标 Tick 并计算连续已覆盖的精确安全边界（供 UniV3 与 AeroCL 共用）
+/// 根据多 word `tickBitmap` 结果筛选目标 Tick 并计算连续已覆盖的精确安全边界（供 UniV3 与 AeroCL 共用）。
+/// 若 `center_word` 本身读取失败，直接返回 `(Vec::new(), None)`，绝不构造虚假安全边界。
 fn select_nearby_ticks_and_bounds(
     bitmaps: Vec<Option<(i16, U256)>>,
     center_word: i16,
     tick_spacing: i32,
     current_tick: i32,
     max_ticks_per_side: usize,
-) -> (Vec<i32>, (i32, i32)) {
+) -> (Vec<i32>, Option<(i32, i32)>) {
     let mut ok_words: HashSet<i16> = HashSet::new();
     let mut all_ticks = Vec::new();
     for item in bitmaps.into_iter().flatten() {
@@ -1529,6 +1655,10 @@ fn select_nearby_ticks_and_bounds(
             item.1,
             tick_spacing,
         ));
+    }
+
+    if !ok_words.contains(&center_word) {
+        return (Vec::new(), None);
     }
 
     // 仅采信从 center_word 向两侧连续成功读取的 word 边界，防止中间某 word 失败造成安全边界虚大
@@ -1583,7 +1713,7 @@ fn select_nearby_ticks_and_bounds(
 
     let mut target_ticks = left_ticks;
     target_ticks.extend(right_ticks);
-    (target_ticks, (min_bound, max_bound))
+    (target_ticks, Some((min_bound, max_bound)))
 }
 
 #[cfg(test)]
@@ -1619,10 +1749,17 @@ mod tests {
             Some((1, U256::from(1u64) << 5)),
             Some((2, U256::ZERO)),
         ];
-        let (ticks, (min_b, max_b)) = select_nearby_ticks_and_bounds(bitmaps, 0, 1, 10, 64);
+        let (ticks, bounds) = select_nearby_ticks_and_bounds(bitmaps, 0, 1, 10, 64);
+        let (min_b, max_b) = bounds.expect("center word 0 succeeded");
         assert_eq!(min_b, 0); // word 0 起点
         assert_eq!(max_b, 3 * 256 - 1); // word 2 终点 (767)
         assert_eq!(ticks, vec![10, 256 + 5]);
+
+        // center_word (0) 本身失败时必须返回 None，绝不伪造边界
+        let missing_center = vec![Some((-1, U256::from(1u64))), None, Some((1, U256::from(1u64)))];
+        let (t2, b2) = select_nearby_ticks_and_bounds(missing_center, 0, 1, 10, 64);
+        assert!(t2.is_empty());
+        assert!(b2.is_none());
     }
 
     #[test]
