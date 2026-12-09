@@ -57,8 +57,20 @@ impl ArbGraph {
     /// 从当前内存池仓按优先级为多个本位币（如 WETH / USDC / cbBTC / AERO）构建 2~3 跳闭环，
     /// 并对同向循环位移自动去重，优先保留高优先级本位币作为起点。
     pub fn build_multi_base(store: &PoolStore, base_tokens: &[Address]) -> Self {
-        let mut adj: HashMap<Address, Vec<(Address, Address, DexProtocol, u32, i32, bool)>> =
-            HashMap::new();
+        Self::build_multi_base_with_hops(store, base_tokens, 3)
+    }
+
+    /// 与 [`Self::build_multi_base`] 相同，但可配置闭环最大跳数（2~4）。
+    /// 4 跳会显著增加闭环数量与运行期 CPU 开销，仅在确需覆盖更长路径时启用。
+    pub fn build_multi_base_with_hops(
+        store: &PoolStore,
+        base_tokens: &[Address],
+        max_hops: u32,
+    ) -> Self {
+        let max_hops = max_hops.clamp(2, 4) as usize;
+        // 单跳边：(pool, token_out, protocol, fee_pips, tick_spacing, zero_for_one)
+        type Edge = (Address, Address, DexProtocol, u32, i32, bool);
+        let mut adj: HashMap<Address, Vec<Edge>> = HashMap::new();
 
         for pool in store.all_pools() {
             if !pool.has_liquidity() {
@@ -75,77 +87,104 @@ impl ArbGraph {
             adj.entry(t1).or_default().push((addr, t0, proto, fee, ts, false));
         }
 
+        // 闭环总数安全上限，防止 4 跳在高连接度图上规模失控
+        const MAX_CYCLES: usize = 200_000;
+
         let mut cycles = Vec::new();
         let mut seen_keys: HashSet<Vec<(Address, bool)>> = HashSet::new();
+
+        fn hop_of(
+            token_in: Address,
+            edge: &(Address, Address, DexProtocol, u32, i32, bool),
+        ) -> SwapHop {
+            SwapHop {
+                pool_address: edge.0,
+                protocol: edge.2,
+                fee_pips: edge.3,
+                tick_spacing: edge.4,
+                zero_for_one: edge.5,
+                token_in,
+                token_out: edge.1,
+            }
+        }
+
+        fn visit(
+            adj: &HashMap<Address, Vec<(Address, Address, DexProtocol, u32, i32, bool)>>,
+            base: Address,
+            max_hops: usize,
+            path: &mut Vec<SwapHop>,
+            visited_pools: &mut HashSet<Address>,
+            cycles: &mut Vec<ArbCycle>,
+            seen_keys: &mut HashSet<Vec<(Address, bool)>>,
+        ) -> bool {
+            if cycles.len() >= MAX_CYCLES {
+                return false;
+            }
+            let tail_token = match path.last() {
+                Some(h) => h.token_out,
+                None => return true,
+            };
+            let Some(edges) = adj.get(&tail_token) else {
+                return true;
+            };
+            for edge in edges {
+                if visited_pools.contains(&edge.0) {
+                    continue;
+                }
+                let hop = hop_of(tail_token, edge);
+
+                if edge.1 == base {
+                    // 闭环必须至少 2 跳且不超过 max_hops
+                    if path.len() + 1 >= 2 && path.len() + 1 <= max_hops {
+                        let mut key_hops: Vec<(Address, bool)> =
+                            path.iter().map(|h| (h.pool_address, h.zero_for_one)).collect();
+                        key_hops.push((hop.pool_address, hop.zero_for_one));
+                        let key = canonical_cycle_key(&key_hops);
+                        if seen_keys.insert(key) {
+                            let mut hops = path.clone();
+                            hops.push(hop);
+                            cycles.push(ArbCycle {
+                                base_token: base,
+                                hops,
+                            });
+                        }
+                    }
+                    continue;
+                }
+
+                // 扩展一条非闭合边（需为后续闭合边预留一跳空间）
+                if path.len() + 1 < max_hops {
+                    visited_pools.insert(edge.0);
+                    path.push(hop);
+                    if !visit(adj, base, max_hops, path, visited_pools, cycles, seen_keys) {
+                        path.pop();
+                        visited_pools.remove(&edge.0);
+                        return false;
+                    }
+                    path.pop();
+                    visited_pools.remove(&edge.0);
+                }
+            }
+            true
+        }
 
         for &base_token in base_tokens {
             let Some(first_edges) = adj.get(&base_token) else {
                 continue;
             };
-            for &(p1, t1, proto1, fee1, ts1, zfo1) in first_edges {
-                let hop1 = SwapHop {
-                    pool_address: p1,
-                    protocol: proto1,
-                    fee_pips: fee1,
-                    tick_spacing: ts1,
-                    zero_for_one: zfo1,
-                    token_in: base_token,
-                    token_out: t1,
-                };
-
-                if let Some(second_edges) = adj.get(&t1) {
-                    for &(p2, t2, proto2, fee2, ts2, zfo2) in second_edges {
-                        if p2 == p1 {
-                            continue;
-                        }
-                        let hop2 = SwapHop {
-                            pool_address: p2,
-                            protocol: proto2,
-                            fee_pips: fee2,
-                            tick_spacing: ts2,
-                            zero_for_one: zfo2,
-                            token_in: t1,
-                            token_out: t2,
-                        };
-
-                        // 2 跳闭环：base -> t1 -> base
-                        if t2 == base_token {
-                            let key = canonical_cycle_key(&[(p1, zfo1), (p2, zfo2)]);
-                            if seen_keys.insert(key) {
-                                cycles.push(ArbCycle {
-                                    base_token,
-                                    hops: vec![hop1.clone(), hop2],
-                                });
-                            }
-                            continue;
-                        }
-
-                        // 3 跳三角闭环：base -> t1 -> t2 -> base
-                        if let Some(third_edges) = adj.get(&t2) {
-                            for &(p3, t3, proto3, fee3, ts3, zfo3) in third_edges {
-                                if t3 != base_token || p3 == p1 || p3 == p2 {
-                                    continue;
-                                }
-                                let key =
-                                    canonical_cycle_key(&[(p1, zfo1), (p2, zfo2), (p3, zfo3)]);
-                                if seen_keys.insert(key) {
-                                    let hop3 = SwapHop {
-                                        pool_address: p3,
-                                        protocol: proto3,
-                                        fee_pips: fee3,
-                                        tick_spacing: ts3,
-                                        zero_for_one: zfo3,
-                                        token_in: t2,
-                                        token_out: base_token,
-                                    };
-                                    cycles.push(ArbCycle {
-                                        base_token,
-                                        hops: vec![hop1.clone(), hop2.clone(), hop3],
-                                    });
-                                }
-                            }
-                        }
-                    }
+            for edge in first_edges {
+                let mut path: Vec<SwapHop> = vec![hop_of(base_token, edge)];
+                let mut visited_pools: HashSet<Address> = HashSet::from([edge.0]);
+                if !visit(
+                    &adj,
+                    base_token,
+                    max_hops,
+                    &mut path,
+                    &mut visited_pools,
+                    &mut cycles,
+                    &mut seen_keys,
+                ) {
+                    break;
                 }
             }
         }

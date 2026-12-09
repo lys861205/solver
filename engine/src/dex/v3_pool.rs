@@ -1,6 +1,7 @@
 use alloy::primitives::{Address, U256};
 use anyhow::{bail, Result};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::dex::{DexProtocol, Pool};
 use crate::math::v3::{simulate_v3_swap_exact_in_bounded, MAX_TICK, MIN_TICK};
@@ -17,8 +18,9 @@ pub struct UniV3Pool {
     pub sqrt_price_x96: U256,
     pub tick: i32,
     pub liquidity: u128,
-    /// 已初始化 Tick 的 liquidityNet 映射（tick_index -> liquidity_net）
-    pub ticks: BTreeMap<i32, i128>,
+    /// 已初始化 Tick 的 liquidityNet 映射（tick_index -> liquidity_net）。
+    /// 使用 `Arc` 共享：每批快照克隆池子时 ticks 只做 O(1) 引用计数，Chain 写入时再 `make_mut` 按需复制。
+    pub ticks: Arc<BTreeMap<i32, i128>>,
     /// 已从链上加载的已知安全 Tick 窗口边界 `(min_loaded_tick, max_loaded_tick)`
     pub tick_bounds: Option<(i32, i32)>,
     /// 上次加载 Tick 窗口时的中心参考 Tick（用于左右两侧独立计算漂移余量，防止非对称窗口死循环刷新）
@@ -47,7 +49,7 @@ impl UniV3Pool {
             sqrt_price_x96,
             tick,
             liquidity,
-            ticks: BTreeMap::new(),
+            ticks: Arc::new(BTreeMap::new()),
             tick_bounds: None,
             tick_bounds_anchor: None,
         }
@@ -76,7 +78,7 @@ impl UniV3Pool {
             sqrt_price_x96,
             tick,
             liquidity,
-            ticks: BTreeMap::new(),
+            ticks: Arc::new(BTreeMap::new()),
             tick_bounds: None,
             tick_bounds_anchor: None,
         }
@@ -122,7 +124,7 @@ impl UniV3Pool {
 
     /// 合并/更新后台热补拉的新 Tick 集合与边界（保留最新的 slot0 价格与活跃流动性）
     pub fn apply_refreshed_ticks(&mut self, fresh_ticks: BTreeMap<i32, i128>, bounds: (i32, i32)) {
-        self.ticks = fresh_ticks;
+        self.ticks = Arc::new(fresh_ticks);
         self.set_tick_bounds(bounds.0, bounds.1);
     }
 
@@ -133,7 +135,7 @@ impl UniV3Pool {
         bounds: (i32, i32),
         anchor_tick: i32,
     ) {
-        self.ticks = fresh_ticks;
+        self.ticks = Arc::new(fresh_ticks);
         self.set_tick_bounds_with_anchor(bounds.0, bounds.1, anchor_tick);
     }
 
@@ -185,10 +187,11 @@ impl UniV3Pool {
 
     /// 更新单个初始化 Tick 的 liquidityNet（响应初始化加载）
     pub fn set_tick(&mut self, tick_index: i32, liquidity_net: i128) {
+        let ticks = Arc::make_mut(&mut self.ticks);
         if liquidity_net == 0 {
-            self.ticks.remove(&tick_index);
+            ticks.remove(&tick_index);
         } else {
-            self.ticks.insert(tick_index, liquidity_net);
+            ticks.insert(tick_index, liquidity_net);
         }
     }
 
@@ -268,7 +271,7 @@ impl Pool for UniV3Pool {
             self.tick,
             self.liquidity,
             self.fee_pips,
-            &self.ticks,
+            self.ticks.as_ref(),
             self.tick_bounds,
             zero_for_one,
             amount_in,

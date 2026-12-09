@@ -106,11 +106,12 @@ fn spawn_v3_tick_refresh<P>(
     pool_address: Address,
     tick_spacing: i32,
     current_tick: i32,
-) where
+) -> bool
+where
     P: Provider + Clone + Send + Sync + 'static,
 {
     let Ok(permit) = semaphore.try_acquire_owned() else {
-        return;
+        return false;
     };
 
     tokio::spawn(async move {
@@ -144,6 +145,7 @@ fn spawn_v3_tick_refresh<P>(
             }
         }
     });
+    true
 }
 
 /// 后台事件驱动即时刷新活跃 Aerodrome Slipstream 池动态费率（仅就地更新 `PoolStore`，零整图深拷贝、零阻塞主循环）
@@ -152,14 +154,15 @@ fn spawn_aero_fee_refresh<P>(
     semaphore: Arc<Semaphore>,
     store: Arc<RwLock<PoolStore>>,
     pools: Vec<Address>,
-) where
+) -> bool
+where
     P: Provider + Clone + Send + Sync + 'static,
 {
     if pools.is_empty() {
-        return;
+        return false;
     }
     let Ok(permit) = semaphore.try_acquire_owned() else {
-        return;
+        return false;
     };
 
     tokio::spawn(async move {
@@ -188,6 +191,7 @@ fn spawn_aero_fee_refresh<P>(
             );
         }
     });
+    true
 }
 
 /// 后台异步执行链上 QuoterV2 复核 + 可选合约模拟/发单（主循环零网络 I/O 阻塞）
@@ -1386,6 +1390,7 @@ async fn main() -> Result<()> {
             )?
             .with_extra_signers(&cfg.extra_private_keys)?
             .with_adaptive_bidding(cfg.adaptive_bidding, cfg.max_bribe_bps)
+            .with_max_block_offset(cfg.max_block_offset)
             .with_latest_block(Arc::clone(&latest_block_number));
             if let Some(ref db) = local_revm_db {
                 client = client.with_local_db(Arc::clone(db));
@@ -1398,6 +1403,9 @@ async fn main() -> Result<()> {
                 adaptive_bidding = cfg.adaptive_bidding,
                 base_bribe_bps = cfg.profit_bribe_bps,
                 max_bribe_bps = cfg.max_bribe_bps,
+                max_block_offset = cfg.max_block_offset,
+                max_cycle_hops = cfg.max_cycle_hops,
+                pool_rediscover_secs = cfg.pool_rediscover_secs,
                 intent_bribe_bps = cfg.intent_bribe_bps,
                 shadow_mode = cfg.shadow_mode,
                 skip_preflight_sim = cfg.skip_preflight_sim,
@@ -1470,6 +1478,7 @@ async fn main() -> Result<()> {
         &cfg.ws_rpc_url,
         &token_pairs,
         &base_tokens,
+        cfg.max_cycle_hops,
         None,
         &gas_price_wei,
         &latest_block_number,
@@ -1492,7 +1501,7 @@ async fn main() -> Result<()> {
                 "Zero-gap WS bootstrap failed on startup; falling back to concurrent HTTP snapshot (WS loop will reconnect)"
             );
             let st = load_initial_pools(&http_provider, &token_pairs).await?;
-            let gr = ArbGraph::build_multi_base(&st, &base_tokens);
+            let gr = ArbGraph::build_multi_base_with_hops(&st, &base_tokens, cfg.max_cycle_hops);
             let blk = http_provider.get_block_number().await.unwrap_or(0);
             latest_block_number.fetch_max(blk, Ordering::Relaxed);
             metrics.latest_block.fetch_max(blk, Ordering::Relaxed);
@@ -1625,6 +1634,7 @@ async fn main() -> Result<()> {
     let risk_cfg = RiskConfig {
         max_daily_loss_wei: cfg.max_daily_loss_wei,
         max_gas_price_wei: cfg.max_base_fee_wei,
+        pool_debounce: Duration::from_millis(cfg.pool_debounce_ms),
         ..Default::default()
     };
     let min_wallet_alert_wei = risk_cfg.min_wallet_eth_wei;
@@ -1834,6 +1844,8 @@ async fn main() -> Result<()> {
                 ws_rpc,
                 pairs_clone,
                 bases_clone,
+                cfg.max_cycle_hops,
+                cfg.pool_rediscover_secs,
                 ws_store,
                 ws_graph,
                 event_tx,
@@ -2107,15 +2119,18 @@ async fn main() -> Result<()> {
                         })
                         .collect();
                     if !due_pools.is_empty() {
-                        for &addr in &due_pools {
-                            aero_fee_cooldown.insert(addr, now_fee);
-                        }
-                        spawn_aero_fee_refresh(
+                        // 只有真正抢到刷新许可才写冷却；抢不到留待下次事件重试，避免池子被“冷却致盲”
+                        let spawned = spawn_aero_fee_refresh(
                             http_provider.clone(),
                             Arc::clone(&aero_fee_sem),
                             Arc::clone(&store),
-                            due_pools,
+                            due_pools.clone(),
                         );
+                        if spawned {
+                            for &addr in &due_pools {
+                                aero_fee_cooldown.insert(addr, now_fee);
+                            }
+                        }
                     }
                 }
 
@@ -2126,9 +2141,9 @@ async fn main() -> Result<()> {
                         .map(|t| t.elapsed() >= Duration::from_secs(V3_TICK_REFRESH_COOLDOWN_SECS))
                         .unwrap_or(true);
                     if cooled_down {
-                        tick_refresh_cooldown.insert(pool_addr, Instant::now());
-                        shadow.record_tick_refresh();
-                        spawn_v3_tick_refresh(
+                        // 只有真正抢到刷新许可才写冷却；抢不到留待下一次事件重试，
+                        // 否则信号量耗尽时池子会被冷却 30s 却从未刷新（Tick 越界即被标 Dead）
+                        let spawned = spawn_v3_tick_refresh(
                             http_provider.clone(),
                             Arc::clone(&tick_refresh_sem),
                             Arc::clone(&store),
@@ -2137,6 +2152,10 @@ async fn main() -> Result<()> {
                             tick_spacing,
                             cur_tick,
                         );
+                        if spawned {
+                            tick_refresh_cooldown.insert(pool_addr, Instant::now());
+                            shadow.record_tick_refresh();
+                        }
                     }
                 }
 

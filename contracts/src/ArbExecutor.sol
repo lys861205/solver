@@ -155,6 +155,12 @@ contract ArbExecutor {
     uint256 private transient _activeBaseBalBefore;
     address private transient _activeReactor;
     uint8 private transient _callbackMode; // 0 = legacy SwapStep[], 1 = compact packed, 2 = compact packed + Hop1 prefunded
+    // H-1 修复：Flash 回调参数与 callbackData 指纹全部落瞬态存储，回调不再信任池子传入的 data 参数
+    bytes32 private transient _flashDataHash;
+    address private transient _flashBaseToken;
+    address private transient _flashNextTokenIn;
+    uint256 private transient _flashAmountOwed;
+    uint256 private transient _flashMinProfit;
 
     error Unauthorized();
     error InvalidSteps();
@@ -310,6 +316,12 @@ contract ArbExecutor {
             baseToken, firstTokenOut, amountIn, minProfit, packedSteps[PACKED_STEP_SIZE:]
         );
 
+        _flashDataHash = keccak256(callbackData);
+        _flashBaseToken = baseToken;
+        _flashNextTokenIn = firstTokenOut;
+        _flashAmountOwed = amountIn;
+        _flashMinProfit = minProfit;
+
         _activeFlashPool = firstPool;
         _activeBaseBalBefore = baseBalBefore;
         if (directToSecond) {
@@ -348,6 +360,11 @@ contract ArbExecutor {
         _activeFlashOutBefore = 0;
         _activeBaseBalBefore = 0;
         _callbackMode = 0;
+        _flashDataHash = bytes32(0);
+        _flashBaseToken = address(0);
+        _flashNextTokenIn = address(0);
+        _flashAmountOwed = 0;
+        _flashMinProfit = 0;
 
         uint256 baseBalAfter = IERC20(baseToken).balanceOf(address(this));
         if (baseBalAfter <= baseBalBefore) {
@@ -439,6 +456,12 @@ contract ArbExecutor {
         SwapStep calldata first = steps[0];
         bytes memory callbackData = abi.encode(steps, amountIn, minProfit);
 
+        _flashDataHash = keccak256(callbackData);
+        _flashBaseToken = baseToken;
+        _flashNextTokenIn = first.tokenOut;
+        _flashAmountOwed = amountIn;
+        _flashMinProfit = minProfit;
+
         _activeFlashPool = first.pool;
         _activeFlashOutBefore = firstOutBefore;
         _callbackMode = 0;
@@ -465,6 +488,11 @@ contract ArbExecutor {
 
         _activeFlashPool = address(0);
         _activeFlashOutBefore = 0;
+        _flashDataHash = bytes32(0);
+        _flashBaseToken = address(0);
+        _flashNextTokenIn = address(0);
+        _flashAmountOwed = 0;
+        _flashMinProfit = 0;
 
         uint256 baseBalAfter = IERC20(baseToken).balanceOf(address(this));
         if (baseBalAfter <= baseBalBefore) {
@@ -642,9 +670,10 @@ contract ArbExecutor {
             (bool ok,) = payable(msg.sender).call{value: requiredOutput}("");
             if (!ok) revert TransferFailed();
         } else {
-            // 白名单官方 Reactor 懒最大授权：仅首次授权写存储，后续每笔吃单省 ~5k-20k gas
+            // M-2 修复：仅按本单实际应付精确授权，成交后额度被 Reactor 拉取归零，
+            // 避免最大授权在 Reactor 被移除白名单或升级后被残留额度盗用。
             if (IERC20(outputToken).allowance(address(this), msg.sender) < requiredOutput) {
-                _safeApprove(outputToken, msg.sender, type(uint256).max);
+                _safeApprove(outputToken, msg.sender, requiredOutput);
             }
         }
     }
@@ -679,34 +708,37 @@ contract ArbExecutor {
         bytes calldata data
     ) internal {
         if (msg.sender != _activeFlashPool || sender != address(this)) revert InvalidCallback();
+        // H-1 修复：首跳池子由 operator 指定、可能是恶意合约并伪造回调 data。
+        // 仅接受与本合约发起 Flash Swap 时完全一致的 callbackData，参数一律来自瞬态存储。
+        if (keccak256(data) != _flashDataHash) revert InvalidCallback();
         uint256 borrowedAmount = amount0 > 0 ? amount0 : amount1;
 
         if (_callbackMode == 1) {
-            (address pBaseToken, address pNextTokenIn, uint256 pAmountOwed, uint256 pMinProfit) =
-                _decodePackedCbHeader(data);
-            uint256 pStepIn = _actualFlashReceived(pNextTokenIn, borrowedAmount);
+            uint256 pStepIn = _actualFlashReceived(_flashNextTokenIn, borrowedAmount);
             uint256 pFinalAmount = _executeSwapStepsPackedWithToken(
-                data[PACKED_CB_HEADER:], pNextTokenIn, pStepIn, false, true
+                data[PACKED_CB_HEADER:], _flashNextTokenIn, pStepIn, false, true
             );
-            if (pFinalAmount < pAmountOwed + pMinProfit) {
-                uint256 actualProfit = pFinalAmount > pAmountOwed ? pFinalAmount - pAmountOwed : 0;
-                revert InsufficientProfit(actualProfit, pMinProfit);
+            if (pFinalAmount < _flashAmountOwed + _flashMinProfit) {
+                uint256 actualProfit =
+                    pFinalAmount > _flashAmountOwed ? pFinalAmount - _flashAmountOwed : 0;
+                revert InsufficientProfit(actualProfit, _flashMinProfit);
             }
-            _safeTransfer(pBaseToken, msg.sender, pAmountOwed);
+            _safeTransfer(_flashBaseToken, msg.sender, _flashAmountOwed);
             return;
         }
 
-        (SwapStep[] memory steps, uint256 amountOwed, uint256 minProfit) =
-            abi.decode(data, (SwapStep[], uint256, uint256));
+        // legacy 模式仍从 data 解出路由（其内容已被上方指纹校验绑定），但金额/币种以瞬态存储为准
+        (SwapStep[] memory steps,,) = abi.decode(data, (SwapStep[], uint256, uint256));
 
-        uint256 stepIn = _actualFlashReceived(steps[0].tokenOut, borrowedAmount);
+        uint256 stepIn = _actualFlashReceived(_flashNextTokenIn, borrowedAmount);
         uint256 finalAmount = _executeSwapSteps(steps, 1, stepIn);
 
-        if (finalAmount < amountOwed + minProfit) {
-            uint256 actualProfit = finalAmount > amountOwed ? finalAmount - amountOwed : 0;
-            revert InsufficientProfit(actualProfit, minProfit);
+        if (finalAmount < _flashAmountOwed + _flashMinProfit) {
+            uint256 actualProfit =
+                finalAmount > _flashAmountOwed ? finalAmount - _flashAmountOwed : 0;
+            revert InsufficientProfit(actualProfit, _flashMinProfit);
         }
-        _safeTransfer(steps[0].tokenIn, msg.sender, amountOwed);
+        _safeTransfer(_flashBaseToken, msg.sender, _flashAmountOwed);
     }
 
     function uniswapV3SwapCallback(
@@ -731,10 +763,9 @@ contract ArbExecutor {
         int256 amount1Delta,
         bytes calldata data
     ) internal {
-        uint256 amountOwed = amount0Delta > 0 ? uint256(amount0Delta) : uint256(amount1Delta);
-
         // 嵌套 V3 回调：严格依据瞬态存储中的 tokenIn 与剩余最大应付额付款，完全忽略外部 data，杜绝恶意池盗币
         if (msg.sender == _activeNestedV3Pool) {
+            uint256 amountOwed = amount0Delta > 0 ? uint256(amount0Delta) : uint256(amount1Delta);
             uint256 maxPay = _activeNestedMaxPay;
             if (amountOwed == 0 || amountOwed > maxPay) revert InvalidCallback();
             unchecked {
@@ -745,42 +776,44 @@ contract ArbExecutor {
         }
 
         if (msg.sender != _activeFlashPool) revert InvalidCallback();
+        // H-1 修复：仅接受与本合约发起 Flash Swap 时完全一致的 callbackData，参数一律来自瞬态存储
+        if (keccak256(data) != _flashDataHash) revert InvalidCallback();
         uint256 borrowedAmount = amount0Delta < 0 ? uint256(-amount0Delta) : uint256(-amount1Delta);
 
         uint8 mode = _callbackMode;
         if (mode == 1 || mode == 2) {
-            (address pBaseToken, address pNextTokenIn,, uint256 pMinProfit) =
-                _decodePackedCbHeader(data);
             uint256 pStepIn;
             bool firstPrefunded = (mode == 2);
             if (firstPrefunded) {
                 if (borrowedAmount == 0) revert InvalidCallback();
                 pStepIn = borrowedAmount;
             } else {
-                pStepIn = _actualFlashReceived(pNextTokenIn, borrowedAmount);
+                pStepIn = _actualFlashReceived(_flashNextTokenIn, borrowedAmount);
             }
             uint256 pFinalAmount = _executeSwapStepsPackedWithToken(
-                data[PACKED_CB_HEADER:], pNextTokenIn, pStepIn, firstPrefunded, true
+                data[PACKED_CB_HEADER:], _flashNextTokenIn, pStepIn, firstPrefunded, true
             );
-            if (pFinalAmount < amountOwed + pMinProfit) {
-                uint256 actualProfit = pFinalAmount > amountOwed ? pFinalAmount - amountOwed : 0;
-                revert InsufficientProfit(actualProfit, pMinProfit);
+            if (pFinalAmount < _flashAmountOwed + _flashMinProfit) {
+                uint256 actualProfit =
+                    pFinalAmount > _flashAmountOwed ? pFinalAmount - _flashAmountOwed : 0;
+                revert InsufficientProfit(actualProfit, _flashMinProfit);
             }
-            _safeTransfer(pBaseToken, msg.sender, amountOwed);
+            _safeTransfer(_flashBaseToken, msg.sender, _flashAmountOwed);
             return;
         }
 
-        (SwapStep[] memory steps,, uint256 minProfit) =
-            abi.decode(data, (SwapStep[], uint256, uint256));
+        // legacy 模式仍从 data 解出路由（其内容已被上方指纹校验绑定），但金额/币种以瞬态存储为准
+        (SwapStep[] memory steps,,) = abi.decode(data, (SwapStep[], uint256, uint256));
 
-        uint256 stepIn = _actualFlashReceived(steps[0].tokenOut, borrowedAmount);
+        uint256 stepIn = _actualFlashReceived(_flashNextTokenIn, borrowedAmount);
         uint256 finalAmount = _executeSwapSteps(steps, 1, stepIn);
 
-        if (finalAmount < amountOwed + minProfit) {
-            uint256 actualProfit = finalAmount > amountOwed ? finalAmount - amountOwed : 0;
-            revert InsufficientProfit(actualProfit, minProfit);
+        if (finalAmount < _flashAmountOwed + _flashMinProfit) {
+            uint256 actualProfit =
+                finalAmount > _flashAmountOwed ? finalAmount - _flashAmountOwed : 0;
+            revert InsufficientProfit(actualProfit, _flashMinProfit);
         }
-        _safeTransfer(steps[0].tokenIn, msg.sender, amountOwed);
+        _safeTransfer(_flashBaseToken, msg.sender, _flashAmountOwed);
     }
 
     /// @dev 校验第 0 跳 Flash Swap 实际到账数量，绝不动用合约内既有沉淀资金
@@ -1044,22 +1077,6 @@ contract ArbExecutor {
             zeroForOne := and(flags, 1)
             protocol := shr(1, flags)
             tokenOut := shr(96, calldataload(add(base, 21)))
-        }
-    }
-
-    function _decodePackedCbHeader(
-        bytes calldata data
-    )
-        internal
-        pure
-        returns (address baseToken, address nextTokenIn, uint256 amountOwed, uint256 minProfit)
-    {
-        assembly ("memory-safe") {
-            let base := data.offset
-            baseToken := shr(96, calldataload(base))
-            nextTokenIn := shr(96, calldataload(add(base, 20)))
-            amountOwed := calldataload(add(base, 40))
-            minProfit := calldataload(add(base, 72))
         }
     }
 

@@ -87,6 +87,7 @@ async fn snapshot_while_buffering_ws<P: Provider + Clone>(
     http_provider: &P,
     discovered: &[DiscoveredPool],
     base_tokens: &[Address],
+    max_cycle_hops: u32,
     log_stream: &mut SubscriptionStream<Log>,
     block_stream_opt: &mut Option<SubscriptionStream<Header>>,
     latest_base_fee_wei: &Arc<AtomicU64>,
@@ -146,7 +147,7 @@ async fn snapshot_while_buffering_ws<P: Provider + Clone>(
         .latest_block
         .fetch_max(max_replayed_block, Ordering::Relaxed);
 
-    let fresh_graph = ArbGraph::build_multi_base(&fresh_store, base_tokens);
+    let fresh_graph = ArbGraph::build_multi_base_with_hops(&fresh_store, base_tokens, max_cycle_hops);
     info!(
         snapshot_block,
         buffered_total,
@@ -171,6 +172,7 @@ pub async fn bootstrap_ws_and_snapshot(
     ws_rpc_url: &str,
     token_pairs: &[(Address, Address)],
     base_tokens: &[Address],
+    max_cycle_hops: u32,
     cached_discovered: Option<Vec<DiscoveredPool>>,
     latest_base_fee_wei: &Arc<AtomicU64>,
     latest_block_number: &Arc<AtomicU64>,
@@ -215,6 +217,7 @@ pub async fn bootstrap_ws_and_snapshot(
         &http_provider,
         &discovered,
         base_tokens,
+        max_cycle_hops,
         &mut log_stream,
         &mut block_stream_opt,
         latest_base_fee_wei,
@@ -242,6 +245,8 @@ pub async fn run_ws_sync_loop(
     ws_rpc_url: String,
     token_pairs: Vec<(Address, Address)>,
     base_tokens: Vec<Address>,
+    max_cycle_hops: u32,
+    pool_rediscover_secs: u64,
     store: Arc<RwLock<PoolStore>>,
     graph: Arc<RwLock<Arc<ArbGraph>>>,
     event_tx: mpsc::Sender<PoolUpdateEvent>,
@@ -264,6 +269,7 @@ pub async fn run_ws_sync_loop(
                     &ws_rpc_url,
                     &token_pairs,
                     &base_tokens,
+                    max_cycle_hops,
                     cached_discovered.clone(),
                     &latest_base_fee_wei,
                     &latest_block_number,
@@ -303,8 +309,31 @@ pub async fn run_ws_sync_loop(
         let mut log_stream = session.log_stream;
         let mut block_stream_opt = session.block_stream_opt;
 
+        // 可选：周期性做一次零盲窗全量重订阅，把运行期新部署的池子纳入订阅与闭环图
+        let mut rediscover_tick = if pool_rediscover_secs > 0 {
+            Some(tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(pool_rediscover_secs),
+                Duration::from_secs(pool_rediscover_secs),
+            ))
+        } else {
+            None
+        };
+
         loop {
             tokio::select! {
+                _ = async {
+                    match rediscover_tick.as_mut() {
+                        Some(iv) => { iv.tick().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    info!(
+                        secs = pool_rediscover_secs,
+                        "Periodic pool re-discovery: forcing zero-gap re-bootstrap to pick up newly deployed pools"
+                    );
+                    cached_discovered = None;
+                    break;
+                }
                 maybe_log = log_stream.next() => {
                     let Some(log) = maybe_log else {
                         break;
@@ -344,6 +373,7 @@ pub async fn run_ws_sync_loop(
                                         &http_provider,
                                         disc,
                                         &base_tokens,
+                                        max_cycle_hops,
                                         &mut log_stream,
                                         &mut block_stream_opt,
                                         &latest_base_fee_wei,

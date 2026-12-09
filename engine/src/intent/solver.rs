@@ -269,7 +269,7 @@ pub fn solve_intent_with_min_profit(
 }
 
 /// 估算池子在目标计价币种侧的有效流动性深度（V2 取真实储备，V3/CL 取当前价位虚拟储备）
-fn pool_depth_for_token(pool: &DexPool, quote_token: Address) -> U256 {
+pub(crate) fn pool_depth_for_token(pool: &DexPool, quote_token: Address) -> U256 {
     match pool {
         DexPool::UniswapV2(v2) => {
             if quote_token == v2.token0 {

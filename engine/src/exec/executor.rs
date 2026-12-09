@@ -371,8 +371,9 @@ struct SignerSlot {
 }
 
 /// 按池子链上竞争反馈自适应调节竞价比例的 AIMD 控制器：
-/// - 竞争性 Revert（被抢跑）时对路径池子 +500 bps（+5%），最高升至 `max_bribe_bps`；
-/// - 盈利确认时对路径池子 -200 bps（-2%），最低降至 `min_bribe_bps`，避免在低竞争长尾池长期溢价。
+/// - 竞争性 Revert（被抢跑）时对路径池子 +1000 bps（+10%），最高升至 `max_bribe_bps`；
+/// - 盈利确认时对路径池子 -350 bps（-3.5%），最低降至 `min_bribe_bps`，避免在低竞争长尾池长期溢价。
+/// 相对 200ms 出块，采用较大的步长以便在数次竞争反馈内快速逼近市场均衡出价。
 pub struct AdaptiveBidder {
     enabled: bool,
     base_bribe_bps: u64,
@@ -410,7 +411,7 @@ impl AdaptiveBidder {
             .unwrap_or(self.base_bribe_bps)
     }
 
-    /// 竞争性 Revert 反馈：抬高相关池子竞价比例 (+500 bps)
+    /// 竞争性 Revert 反馈：抬高相关池子竞价比例 (+1000 bps)
     pub fn record_outbid(&self, pools: &[Address]) {
         if !self.enabled || pools.is_empty() {
             return;
@@ -418,12 +419,12 @@ impl AdaptiveBidder {
         if let Ok(mut guard) = self.pool_bribes.write() {
             for &p in pools {
                 let entry = guard.entry(p).or_insert(self.base_bribe_bps);
-                *entry = entry.saturating_add(500).min(self.max_bribe_bps);
+                *entry = entry.saturating_add(1_000).min(self.max_bribe_bps);
             }
         }
     }
 
-    /// 盈利成交反馈：温和回调相关池子竞价比例 (-200 bps)
+    /// 盈利成交反馈：温和回调相关池子竞价比例 (-350 bps)
     pub fn record_win(&self, pools: &[Address]) {
         if !self.enabled || pools.is_empty() {
             return;
@@ -431,7 +432,7 @@ impl AdaptiveBidder {
         if let Ok(mut guard) = self.pool_bribes.write() {
             for &p in pools {
                 let entry = guard.entry(p).or_insert(self.base_bribe_bps);
-                *entry = entry.saturating_sub(200).max(self.min_bribe_bps);
+                *entry = entry.saturating_sub(350).max(self.min_bribe_bps);
             }
         }
     }
@@ -528,6 +529,8 @@ pub struct ArbExecutorClient {
     signers: Vec<SignerSlot>,
     gas_limit: u64,
     max_priority_fee_wei: u128,
+    /// 合约级 `maxBlockNumber` 相对当前块的偏移（Base ~200ms/块；越小越省 stale revert gas，越大越耐网络抖动）
+    max_block_offset: u64,
     bidder: AdaptiveBidder,
     /// 实盘跳过远程 `eth_call` 预模拟直接本地签名并多节点广播（零前置 RTT，依赖合约 `minProfit` 兜底）
     skip_preflight_sim: bool,
@@ -577,6 +580,7 @@ impl ArbExecutorClient {
             signers,
             gas_limit,
             max_priority_fee_wei,
+            max_block_offset: 2,
             bidder: AdaptiveBidder::new(false, profit_bribe_bps, profit_bribe_bps.max(9_000)),
             skip_preflight_sim,
             latest_block_number: None,
@@ -606,7 +610,13 @@ impl ArbExecutorClient {
         Ok(self)
     }
 
-    /// 配置按池自适应竞价控制器（AIMD：被抢跑 +5%，成功成交 -2%）
+    /// 配置合约级 `maxBlockNumber` 相对当前块的偏移（默认 2 块，Base 约 400ms）
+    pub fn with_max_block_offset(mut self, offset: u64) -> Self {
+        self.max_block_offset = offset;
+        self
+    }
+
+    /// 配置按池自适应竞价控制器（AIMD：被抢跑 +10%，成功成交 -3.5%）
     pub fn with_adaptive_bidding(mut self, enabled: bool, max_bribe_bps: u64) -> Self {
         self.bidder = AdaptiveBidder::new(enabled, self.bidder.base_bribe_bps, max_bribe_bps);
         self
@@ -1260,7 +1270,7 @@ impl ArbExecutorClient {
 
     /// 核心发单入口：先用持久化连接执行块高对齐的免费 `eth_call` 预模拟；实盘时本地手签 Raw Tx 并并发广播
     ///
-    /// - `current_block_hint`: 若提供当前块高 `B`，自动设置合约级过期保护 `maxBlockNumber = B + 6`（Base 200ms 出块下约 1.2s），防止网络抖动误触发 Expired 或延迟踩坑。
+    /// - `current_block_hint`: 若提供当前块高 `B`，自动设置合约级过期保护 `maxBlockNumber = B + max_block_offset`（默认 2 块，Base 下约 400ms），防止网络抖动误触发 Expired 或延迟踩坑。
     /// - `current_base_fee_wei`: 来自 `newHeads` 的实时 `baseFeePerGas`，用于零往返计算 `max_fee_per_gas`。
     /// - `l1_data_fee_wei`: 来自 Base `GasPriceOracle` 的实时 L1 数据费。
     #[allow(clippy::too_many_arguments)]
@@ -1279,7 +1289,9 @@ impl ArbExecutorClient {
         }
         let packed_steps = encode_packed_steps(store, &opp.hops)?;
 
-        let max_block_u64 = current_block_hint.map(|b| b.saturating_add(6)).unwrap_or(0);
+        let max_block_u64 = current_block_hint
+            .map(|b| b.saturating_add(self.max_block_offset))
+            .unwrap_or(0);
         // 严格解耦预期实际消耗（用于 priorityFee 竞价分母与盈亏平衡）与交易上限（防 OOG 缓冲）
         let mut expected_gas_used = estimate_arb_gas_units(&opp.hops);
         let mut tx_gas_limit = apply_gas_limit_buffer(expected_gas_used, 130, self.gas_limit);
@@ -1411,7 +1423,9 @@ impl ArbExecutorClient {
                 .await;
         }
 
-        let max_block_u64 = current_block_hint.map(|b| b.saturating_add(6)).unwrap_or(0);
+        let max_block_u64 = current_block_hint
+            .map(|b| b.saturating_add(self.max_block_offset))
+            .unwrap_or(0);
 
         let mut probe_params = Vec::with_capacity(opps.len());
         let mut packed_steps_vec = Vec::with_capacity(opps.len());
@@ -1804,7 +1818,9 @@ impl ArbExecutorClient {
         // 目标打包区块为下一块且不早于 auction_start_block（在 startBlock - 1 提前打入 startBlock 当块）
         let target_block =
             current_block_hint.map(|b| b.saturating_add(1).max(plan.order.auction_start_block));
-        let max_block_u64 = target_block.map(|b| b.saturating_add(6)).unwrap_or(0);
+        let max_block_u64 = target_block
+            .map(|b| b.saturating_add(self.max_block_offset))
+            .unwrap_or(0);
 
         let signed = IArbExecutor::SignedOrder {
             order: plan.order.encoded_order.clone(),
@@ -2456,19 +2472,19 @@ mod tests {
 
         assert_eq!(bidder.effective_bribe_bps(&[p_hot, p_cold]), 5000);
 
-        // 连续 3 次被抢跑：+1500 bps => 6500 bps
+        // 连续 3 次被抢跑：+3000 bps => 8000 bps
         bidder.record_outbid(&[p_hot]);
         bidder.record_outbid(&[p_hot]);
         bidder.record_outbid(&[p_hot]);
-        assert_eq!(bidder.effective_bribe_bps(&[p_hot]), 6500);
+        assert_eq!(bidder.effective_bribe_bps(&[p_hot]), 8000);
         // 路径含高竞争池 + 低竞争池时，取竞争度更高的池子出价比例
-        assert_eq!(bidder.effective_bribe_bps(&[p_hot, p_cold]), 6500);
+        assert_eq!(bidder.effective_bribe_bps(&[p_hot, p_cold]), 8000);
         // 低竞争池不受影响
         assert_eq!(bidder.effective_bribe_bps(&[p_cold]), 5000);
 
-        // 盈利成交温和回调 -200 bps
+        // 盈利成交温和回调 -350 bps
         bidder.record_win(&[p_hot]);
-        assert_eq!(bidder.effective_bribe_bps(&[p_hot]), 6300);
+        assert_eq!(bidder.effective_bribe_bps(&[p_hot]), 7650);
 
         // 连续赢单也不会跌破 min_bribe_bps (2500)
         for _ in 0..30 {

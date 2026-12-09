@@ -75,12 +75,18 @@ pub struct AppConfig {
     pub max_priority_fee_wei: u128,
     /// 允许执行的最大基础 BaseFee（默认 5 gwei，仅拦截异常拥堵，不封顶毛利驱动的 Priority Fee）
     pub max_base_fee_wei: U256,
-    /// DEX 套利基准竞价比例（bps，默认 5000 = 50%）
+    /// DEX 套利基准竞价比例（bps，默认 8000 = 80%）
     pub profit_bribe_bps: u64,
-    /// 是否启用按池子胜率/抢跑反馈的自适应竞价（默认 true：竞争 Revert +5%，成功成交 -2%）
+    /// 是否启用按池子胜率/抢跑反馈的自适应竞价（默认 true：竞争 Revert +10%，成功成交 -3.5%）
     pub adaptive_bidding: bool,
     /// 自适应竞价最高比例上限（bps，默认 9000 = 90%）
     pub max_bribe_bps: u64,
+    /// 合约级 `maxBlockNumber` 相对当前块的偏移（默认 2 块，Base 约 400ms）
+    pub max_block_offset: u64,
+    /// 闭环最大跳数（2~4，默认 3；设为 4 会显著增加运行期闭环数量与 CPU 开销）
+    pub max_cycle_hops: u32,
+    /// 运行期重新发现新池并入图周期（秒，0 表示禁用；启用后定时做一次零盲窗全量重订阅）
+    pub pool_rediscover_secs: u64,
     /// UniswapX PriorityOrder 专属高竞争竞价比例（bps，默认 8800 = 88%，与 DEX 套利解耦）
     pub intent_bribe_bps: u64,
     /// 实盘 DEX 套利跳过远程 `eth_call` 预模拟直接本地签名并发广播（默认 false；仅影响 DEX 套利，不影响 UniswapX 意图单）
@@ -98,6 +104,8 @@ pub struct AppConfig {
     pub intent_poll_interval_ms: u64,
     /// 日内最大允许净亏损止损线（UTC 自然日，wei，0 表示不限制，默认 0.01 ETH）
     pub max_daily_loss_wei: U256,
+    /// 同池子防抖冷却（ms，默认 50；in-flight 池锁已防止同池并发，过大的防抖会漏掉跨块连续机会）
+    pub pool_debounce_ms: u64,
     /// 热钱包自动 Gas 补充触发水位（wei，0 表示禁用独立补气交易；默认 0.005 ETH，高于 0.002 ETH 停机线）
     pub auto_gas_refill_trigger_wei: U256,
     /// Aerodrome Slipstream 动态费率 Multicall3 刷新周期（秒，默认 15s；设 0 禁用）
@@ -170,7 +178,7 @@ impl AppConfig {
             U256::from_str_radix(&max_base_fee_str, 10).context("invalid MAX_BASE_FEE_WEI")?;
 
         let profit_bribe_bps = std::env::var("PROFIT_BRIBE_BPS")
-            .unwrap_or_else(|_| "5000".to_string())
+            .unwrap_or_else(|_| "8000".to_string())
             .parse::<u64>()
             .context("invalid PROFIT_BRIBE_BPS")?
             .min(9_500);
@@ -185,6 +193,23 @@ impl AppConfig {
             .parse::<u64>()
             .context("invalid MAX_BRIBE_BPS")?
             .clamp(profit_bribe_bps, 9_500);
+
+        let max_block_offset = std::env::var("MAX_BLOCK_OFFSET")
+            .unwrap_or_else(|_| "2".to_string())
+            .parse::<u64>()
+            .context("invalid MAX_BLOCK_OFFSET")?
+            .clamp(1, 12);
+
+        let max_cycle_hops = std::env::var("MAX_CYCLE_HOPS")
+            .unwrap_or_else(|_| "3".to_string())
+            .parse::<u32>()
+            .context("invalid MAX_CYCLE_HOPS")?
+            .clamp(2, 4);
+
+        let pool_rediscover_secs = std::env::var("POOL_REDISCOVER_SECS")
+            .unwrap_or_else(|_| "0".to_string())
+            .parse::<u64>()
+            .context("invalid POOL_REDISCOVER_SECS")?;
 
         let intent_bribe_bps = std::env::var("INTENT_BRIBE_BPS")
             .unwrap_or_else(|_| "8800".to_string())
@@ -233,6 +258,11 @@ impl AppConfig {
             .unwrap_or_else(|_| "10000000000000000".to_string()); // 默认 0.01 ETH
         let max_daily_loss_wei =
             U256::from_str_radix(&max_daily_loss_str, 10).context("invalid MAX_DAILY_LOSS_WEI")?;
+
+        let pool_debounce_ms = std::env::var("POOL_DEBOUNCE_MS")
+            .unwrap_or_else(|_| "50".to_string())
+            .parse::<u64>()
+            .context("invalid POOL_DEBOUNCE_MS")?;
 
         let auto_refill_str = std::env::var("AUTO_GAS_REFILL_TRIGGER_WEI")
             .unwrap_or_else(|_| "5000000000000000".to_string()); // 默认 0.005 ETH
@@ -286,6 +316,9 @@ impl AppConfig {
             profit_bribe_bps,
             adaptive_bidding,
             max_bribe_bps,
+            max_block_offset,
+            max_cycle_hops,
+            pool_rediscover_secs,
             intent_bribe_bps,
             skip_preflight_sim,
             enable_local_revm,
@@ -296,6 +329,7 @@ impl AppConfig {
             uniswapx_api_url,
             intent_poll_interval_ms,
             max_daily_loss_wei,
+            pool_debounce_ms,
             auto_gas_refill_trigger_wei,
             aero_fee_refresh_secs,
             journal_path,

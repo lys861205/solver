@@ -874,6 +874,29 @@ contract ArbExecutorTest {
         require(usdc.balanceOf(address(executor)) == 1000 ether, "USDC balance must be intact");
     }
 
+    function testCompromisedOperatorCannotForgeFlashCallbackData() public {
+        address hotBot = address(0xB07);
+        executor.setOperator(hotBot);
+
+        // 合约内沉淀 10 WETH：若 H-1 未修复，恶意首跳池可伪造回调参数将其盗走
+        weth.mint(address(executor), 10 ether);
+
+        // 恶意首跳池：忽略 executor 传入的 data，伪造“对 WETH 欠款 10 ether 且无剩余步”的回调
+        EvilForgedDataV2Pool evil = new EvilForgedDataV2Pool(address(weth), address(usdc));
+
+        // 外层 baseToken = USDC；第 0 跳 tokenOut = cbBTC（合约余额 0，制造跨币种差值），末跳 tokenOut = USDC
+        bytes memory packedSteps = bytes.concat(
+            _packStep(address(evil), 0, true, address(cbbtc)),
+            _packStep(address(0xDEAD), 0, false, address(usdc))
+        );
+
+        vm.prank(hotBot);
+        vm.expectRevert(ArbExecutor.InvalidCallback.selector);
+        executor.executeArbPacked(address(usdc), packedSteps, 1, 0, 0);
+
+        require(weth.balanceOf(address(executor)) == 10 ether, "WETH must remain intact");
+    }
+
     function testBatchArbPackedIsolatesFailedItemViaTryCatch() public {
         // 闭环 0：大肉单（WETH -> USDC -> WETH，盈利 >0.05 WETH）
         MockUniV2Pair v2a = new MockUniV2Pair(address(weth), address(usdc));
@@ -1068,7 +1091,7 @@ contract ArbExecutorTest {
         require(weth.balanceOf(address(executor)) - balBefore == profit3, "3-hop balance mismatch");
     }
 
-    function testZeroCapitalUniswapXPackedFillAndLazyApproveReuse() public {
+    function testZeroCapitalUniswapXPackedFillAndExactApproveConsumed() public {
         MockPriorityOrderReactor reactor = new MockPriorityOrderReactor();
         executor.setAllowedReactor(address(reactor), true);
         address swapper = address(0x5A11);
@@ -1097,21 +1120,25 @@ contract ArbExecutorTest {
             sig: hex"1234"
         });
 
-        // 首次成交：懒最大授权被写入
+        // 首次成交：精确授权，Reactor 拉取后额度归零（无残留最大授权）
         uint256 profit1 = executor.fillUniswapXPacked(
             address(reactor), signed, packedSteps, 0.01 ether, uint64(block.number + 2)
         );
         require(profit1 > 0.04 ether, "expected >0.04 WETH profit on packed intent #1");
         require(
-            weth.allowance(address(executor), address(reactor)) > type(uint256).max / 2,
-            "expected lazy max allowance after first fill"
+            weth.allowance(address(executor), address(reactor)) == 0,
+            "exact allowance must be fully consumed after fill"
         );
 
-        // 二次成交：直接复用授权无需再写 approve 存储槽
+        // 二次成交：每笔独立精确授权，仍可正常完成
         uint256 profit2 = executor.fillUniswapXPacked(
             address(reactor), signed, packedSteps, 0.01 ether, uint64(block.number + 2)
         );
         require(profit2 > 0.02 ether, "expected >0.02 WETH profit on packed intent #2");
+        require(
+            weth.allowance(address(executor), address(reactor)) == 0,
+            "no residual reactor allowance"
+        );
         require(weth.balanceOf(swapper) == 1.84 ether, "swapper must receive both fills");
     }
 
@@ -1302,5 +1329,30 @@ contract EvilOverchargeNestedV3Pool is IUniswapV3Pool {
             int256(5 ether), -int256(5 ether), abi.encodePacked(stealToken)
         );
         return (-int256(5 ether), int256(5 ether));
+    }
+}
+
+/// @notice 恶意首跳 V2 池：无视 executor 传入的 data，伪造“对本币种欠款”的回调，
+///         用于回归验证 H-1（Flash 回调必须只接受与发起时完全一致的 callbackData）
+contract EvilForgedDataV2Pool is IUniswapV2Pair {
+    address public override token0;
+    address public override token1;
+    address internal immutable wethToken;
+
+    constructor(address _weth, address _other) {
+        wethToken = _weth;
+        token0 = _weth;
+        token1 = _other;
+    }
+
+    function getReserves() external pure override returns (uint112, uint112, uint32) {
+        return (1e18, 1e18, 0);
+    }
+
+    function swap(uint256, uint256, address, bytes calldata) external override {
+        // 伪造回调头：baseToken=WETH, nextTokenIn=WETH, amountOwed=10 ether, minProfit=0，且不附带任何剩余步
+        bytes memory forged =
+            abi.encodePacked(wethToken, wethToken, uint256(10 ether), uint256(0));
+        ArbExecutor(payable(msg.sender)).uniswapV2Call(msg.sender, uint256(1 ether), 0, forged);
     }
 }

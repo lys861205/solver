@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use alloy::primitives::{hex, Address, B256, U256};
 use alloy::providers::{Provider, RootProvider};
-use alloy::rpc::types::Log;
+use alloy::rpc::types::{Log, TransactionReceipt};
 use alloy::sol;
 use alloy::sol_types::{SolError, SolEvent};
 use tokio::sync::{mpsc, Mutex, RwLock};
@@ -559,12 +559,40 @@ async fn track_single_tx(
     loop {
         tokio::time::sleep(Duration::from_millis(300)).await;
 
-        match provider.get_transaction_receipt(item.tx_hash).await {
-            Ok(Some(receipt)) => {
+        // #2 修复：用一次 raw_request 同时取回执与 OP Stack `l1Fee`，省掉第二次 eth_getTransactionReceipt；
+        // alloy 的强类型 TransactionReceipt 反序列化会丢弃 l1Fee，故先取原始 JSON 字段再转回执。
+        let fetched: Result<Option<(TransactionReceipt, U256)>, String> = match provider
+            .raw_request::<_, Option<serde_json::Value>>(
+                "eth_getTransactionReceipt".into(),
+                (item.tx_hash,),
+            )
+            .await
+        {
+            Ok(None) => Ok(None),
+            Ok(Some(val)) => {
+                let l1_fee = val
+                    .get("l1Fee")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_hex_u256)
+                    .unwrap_or(U256::ZERO);
+                match serde_json::from_value::<TransactionReceipt>(val) {
+                    Ok(receipt) => Ok(Some((receipt, l1_fee))),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            Err(e) => Err(e.to_string()),
+        };
+
+        match fetched {
+            Ok(Some((receipt, l1_fee_wei))) => {
+                // 回执已到手，池子状态与签名 nonce 都已是链上终态，立即释放负载锁，
+                // 不再让 Revert 归因诊断（1.5s+3s 超时）占住热门池子在途锁。
+                drop(_pool_release_guard);
+                drop(_signer_settle_guard);
+
                 let gas_used = U256::from(receipt.gas_used);
                 let eff_gas_price = U256::from(receipt.effective_gas_price);
                 let l2_gas_cost_wei = gas_used.saturating_mul(eff_gas_price);
-                let l1_fee_wei = fetch_op_l1_fee_wei(provider, item.tx_hash).await;
                 let total_gas_cost_wei = l2_gas_cost_wei.saturating_add(l1_fee_wei);
                 let elapsed_ms = item.broadcast_at.elapsed().as_millis() as u64;
 

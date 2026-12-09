@@ -5,7 +5,7 @@ use anyhow::Result;
 
 use crate::config::base_addresses::{CBBTC, CBETH, EURC, USDBC, USDC, WETH, WSTETH};
 use crate::dex::{DexPool, Pool};
-use crate::intent::solver::estimate_value_in_weth;
+use crate::intent::solver::{estimate_value_in_weth, pool_depth_for_token};
 use crate::math::v2::optimal_two_pool_v2_input;
 use crate::rpc::store::PoolStore;
 use crate::strategy::graph::{ArbCycle, SwapHop};
@@ -250,15 +250,148 @@ fn gross_profit(store: &PoolStore, cycle: &ArbCycle, amount_in: U256) -> U256 {
     }
 }
 
-/// 通用最优输入量求解器（V2-V2 闭式解析快通道 + 多本位精度对数探针 + 三分搜索精确寻峰）
+/// 依据闭环中所有持有本位币的池子深度，动态推导探针上界，避免固定桶截断深池大价差机会。
+fn dynamic_max_probe(
+    store: &PoolStore,
+    cycle: &ArbCycle,
+    token_max: U256,
+    min_probe: U256,
+) -> U256 {
+    let mut depth_cap = U256::MAX;
+    for hop in &cycle.hops {
+        let Some(pool) = store.get(&hop.pool_address) else {
+            continue;
+        };
+        let depth = pool_depth_for_token(pool, cycle.base_token);
+        if !depth.is_zero() {
+            depth_cap = depth_cap.min(depth);
+        }
+    }
+    if depth_cap == U256::MAX {
+        return token_max;
+    }
+    // 绝对安全上限：防止异常虚拟深度导致探针发散
+    let abs_cap = token_max.saturating_mul(U256::from(100u64));
+    depth_cap.min(abs_cap).max(min_probe)
+}
+
+/// 生成 `[min, max]` 区间内的对数等距种子点（含 min）。
+fn log_spaced_seeds(min: U256, max: U256, n: usize) -> Vec<U256> {
+    let mut out = Vec::with_capacity(n);
+    out.push(min);
+    if n <= 1 || max <= min {
+        return out;
+    }
+    let min_f = u256_to_f64(min).max(1.0);
+    let max_f = u256_to_f64(max).max(min_f);
+    let ln_ratio = (max_f / min_f).ln();
+    let mut last = min;
+    for i in 1..n {
+        let t = i as f64 / (n - 1) as f64;
+        let v = (min_f * (ln_ratio * t).exp()).round();
+        let mut x = f64_to_u256(v);
+        if x <= last {
+            x = last.saturating_add(U256::from(1u64));
+        }
+        if x > max {
+            x = max;
+        }
+        if x > last {
+            out.push(x);
+            last = x;
+        }
+    }
+    out
+}
+
+#[inline]
+fn f64_to_u256(v: f64) -> U256 {
+    if !v.is_finite() || v <= 0.0 {
+        return U256::ZERO;
+    }
+    U256::from(v as u128)
+}
+
+/// 对数网格多起点 + 峰值邻域三分细化：在非凹利润曲线上仍能定位全局最优输入量。
+fn grid_search_best(
+    store: &PoolStore,
+    cycle: &ArbCycle,
+    min_probe: U256,
+    max_probe: U256,
+) -> Option<U256> {
+    const GRID_SEEDS: usize = 24;
+    let seeds = log_spaced_seeds(min_probe, max_probe, GRID_SEEDS);
+    let mut best_i = usize::MAX;
+    let mut best_p = U256::ZERO;
+    for (i, &x) in seeds.iter().enumerate() {
+        let p = gross_profit(store, cycle, x);
+        if p > best_p {
+            best_p = p;
+            best_i = i;
+        }
+    }
+    if best_i == usize::MAX || best_p.is_zero() {
+        return None;
+    }
+    let lo = if best_i == 0 { min_probe } else { seeds[best_i - 1] };
+    let hi = if best_i + 1 >= seeds.len() {
+        max_probe
+    } else {
+        seeds[best_i + 1]
+    };
+    Some(ternary_refine(store, cycle, lo, hi, seeds[best_i], best_p))
+}
+
+/// 在 `[lo, hi]` 内三分收敛，返回精确最优输入量。
+fn ternary_refine(
+    store: &PoolStore,
+    cycle: &ArbCycle,
+    mut lo: U256,
+    mut hi: U256,
+    mut best_x: U256,
+    mut best_p: U256,
+) -> U256 {
+    let three = U256::from(3u64);
+    let tol = U256::from(100u64);
+    for _ in 0..40 {
+        if hi <= lo + tol {
+            break;
+        }
+        let step = (hi - lo) / three;
+        if step.is_zero() {
+            break;
+        }
+        let m1 = lo + step;
+        let m2 = hi - step;
+        let p1 = gross_profit(store, cycle, m1);
+        let p2 = gross_profit(store, cycle, m2);
+        if p1 > best_p {
+            best_p = p1;
+            best_x = m1;
+        }
+        if p2 > best_p {
+            best_p = p2;
+            best_x = m2;
+        }
+        if p1 < p2 {
+            lo = m1;
+        } else {
+            hi = m2;
+        }
+    }
+    best_x
+}
+
+/// 通用最优输入量求解器（V2-V2 闭式解析快通道 + 按池深度动态探针 + 多起点网格/三分细化）
 pub fn optimize_cycle(
     store: &PoolStore,
     cycle: &ArbCycle,
     estimated_gas_cost_wei: U256,
 ) -> Option<ArbOpportunity> {
-    let (min_probe, max_probe) = probe_bounds_for_token(cycle.base_token);
+    let (min_probe, token_max) = probe_bounds_for_token(cycle.base_token);
+    let max_probe = dynamic_max_probe(store, cycle, token_max, min_probe);
 
-    // 0. O(1) 闭式解析快通道：2 跳纯恒定乘积池直接出精确最优解，跳过 32 轮三分搜索
+    // 0. O(1) 闭式解析快通道：2 跳纯恒定乘积池直接出精确最优解，跳过网格搜索
     let best_x = if let Some(dx_analytic) = try_closed_form_two_hop_v2(store, cycle) {
         let clamped = dx_analytic.min(max_probe);
         if gross_profit(store, cycle, clamped).is_zero() {
@@ -266,84 +399,9 @@ pub fn optimize_cycle(
         }
         clamped
     } else {
-        // 1. 双点快速剪枝探针：若极小探针因跨精度（如 0.01 USDC -> 8 位 cbBTC）整除归零，补测 100x 探针防止误杀
-        let p_min = gross_profit(store, cycle, min_probe);
-        let (start_x, start_p) = if !p_min.is_zero() {
-            (min_probe, p_min)
-        } else {
-            let alt_probe = min_probe.saturating_mul(U256::from(100u64)).min(max_probe);
-            let p_alt = gross_profit(store, cycle, alt_probe);
-            if p_alt.is_zero() {
-                return None;
-            }
-            (alt_probe, p_alt)
-        };
-
-        // 2. 指数级扩张寻找峰值大致区间 [lo, hi]
-        let mut prev_x = start_x;
-        let mut best_x = start_x;
-        let mut best_p = start_p;
-
-        let mut cur_x = start_x.saturating_mul(U256::from(4u64));
-        let mut lo = min_probe;
-        let mut hi = cur_x.min(max_probe);
-
-        while cur_x <= max_probe {
-            let cur_p = gross_profit(store, cycle, cur_x);
-            if cur_p > best_p {
-                lo = prev_x;
-                best_p = cur_p;
-                best_x = cur_x;
-                prev_x = cur_x;
-                cur_x = cur_x.saturating_mul(U256::from(4u64));
-                hi = cur_x.min(max_probe);
-            } else {
-                // 利润开始拐头向下，峰值一定在 [lo, cur_x] 内
-                hi = cur_x;
-                break;
-            }
-        }
-
-        // 若一直递增到上限，区间设为 [prev_x / 4, max_probe]
-        if best_x == prev_x && hi > max_probe {
-            hi = max_probe;
-        }
-
-        // 3. 三分搜索收敛至精确最优输入量
-        let three = U256::from(3u64);
-        for _ in 0..32 {
-            if hi <= lo + U256::from(100u64) {
-                break;
-            }
-            let step = (hi - lo) / three;
-            if step.is_zero() {
-                break;
-            }
-            let m1 = lo + step;
-            let m2 = hi - step;
-            let p1 = gross_profit(store, cycle, m1);
-            let p2 = gross_profit(store, cycle, m2);
-
-            if p1 > best_p {
-                best_p = p1;
-                best_x = m1;
-            }
-            if p2 > best_p {
-                best_p = p2;
-                best_x = m2;
-            }
-
-            if p1 < p2 {
-                lo = m1;
-            } else {
-                hi = m2;
-            }
-        }
-
-        if best_p.is_zero() {
-            return None;
-        }
-        best_x
+        // V3/CL 多跳的利润函数在跨 tick 流动性断层处非凹，单一三分搜索可能陷入局部最优。
+        // 改为“对数网格多起点 + 峰值邻域三分细化”，先定位全局最优所在种子区间再精确收敛。
+        grid_search_best(store, cycle, min_probe, max_probe)?
     };
 
     let expected_out = simulate_cycle(store, cycle, best_x).ok()?;
