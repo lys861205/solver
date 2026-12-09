@@ -2,14 +2,11 @@ use alloy::primitives::{Address, U256, U512};
 
 use crate::config::base_addresses::{USDC, WETH};
 use crate::dex::{DexPool, Pool};
-use crate::exec::executor::compute_dynamic_priority_fee_wei;
+use crate::exec::executor::{compute_dynamic_priority_fee_wei, estimate_intent_gas_units};
 use crate::intent::types::DecodedIntentOrder;
 use crate::math::u512_to_u256;
 use crate::rpc::store::PoolStore;
 use crate::strategy::graph::SwapHop;
-
-/// 默认 UniswapX 吃单 Gas 预算（用于计算 priorityFee 竞价成本）
-const DEFAULT_INTENT_GAS_UNITS: u64 = 240_000;
 
 /// 为单笔 UniswapX 用户意图求出的最优兑付方案
 #[derive(Debug, Clone)]
@@ -122,14 +119,33 @@ fn quote_fixed_route(store: &PoolStore, hops: &[SwapHop], amount_in: U256) -> Op
 /// 复用本地 `PoolStore` 为用户意图搜索 1~2 跳最优路由，并针对 `mpsPerPriorityFeeWei` 曲线求解最优出价
 ///
 /// - 先在 `baseline_priority_fee_wei` 处寻找最优路由并验证基础盈余；
-/// - 若存在 `mpsPerPriorityFeeWei` 价格改善斜率，二分寻找盈亏平衡出价上限 `pf_max`，
-///   按 `profit_bribe_bps` 比例出价，避免盲目按 `max_priority_fee_cap` 报价导致误杀盈利单。
+/// - 若存在 `mpsPerPriorityFeeWei` 价格改善斜率，二分寻找满足 `min_profit_wei` 底线的盈亏平衡出价上限 `pf_max`，
+///   按 `intent_bribe_bps`（可高至 9800 = 98%）比例出价，兼顾第一价格密封拍卖胜率与净利润底线。
 pub fn solve_intent(
     store: &PoolStore,
     order: &DecodedIntentOrder,
     max_priority_fee_cap: u128,
     base_gas_cost_wei: U256,
-    profit_bribe_bps: u64,
+    intent_bribe_bps: u64,
+) -> Option<IntentFillPlan> {
+    solve_intent_with_min_profit(
+        store,
+        order,
+        max_priority_fee_cap,
+        base_gas_cost_wei,
+        intent_bribe_bps,
+        U256::ZERO,
+    )
+}
+
+/// 带最低净利润底线约束的 UniswapX 意图求解入口（确保高比例竞价如 85%~95% 绝不穿透 `min_profit_wei`）
+pub fn solve_intent_with_min_profit(
+    store: &PoolStore,
+    order: &DecodedIntentOrder,
+    max_priority_fee_cap: u128,
+    base_gas_cost_wei: U256,
+    intent_bribe_bps: u64,
+    min_profit_wei: U256,
 ) -> Option<IntentFillPlan> {
     let baseline_pf = order.baseline_priority_fee_wei;
     let pf_cap = max_priority_fee_cap.max(baseline_pf);
@@ -152,33 +168,41 @@ pub fn solve_intent(
         return None;
     }
 
-    let gas_units = U256::from(DEFAULT_INTENT_GAS_UNITS);
+    let expected_intent_gas = estimate_intent_gas_units(&hops);
+    let gas_units = U256::from(expected_intent_gas);
     let base_pf_gas = U256::from(baseline_pf).saturating_mul(gas_units);
     let base_surplus = base_dex_out - base_req_out;
     let base_surplus_eth = estimate_value_in_weth(store, order.output_token, base_surplus);
     let base_total_gas = base_gas_cost_wei.saturating_add(base_pf_gas);
-    if base_surplus_eth <= base_total_gas {
+    let min_required_at_base = base_total_gas.saturating_add(min_profit_wei);
+    if base_surplus_eth <= base_total_gas || base_surplus_eth < min_required_at_base {
         return None;
     }
 
-    // 2. 求解最优竞争性 Priority Fee
+    // 2. 求解最优竞争性 Priority Fee（支持高达 98% 的密封拍卖竞价比例，且严格守住 min_profit_wei 底线）
+    let effective_bribe_bps = intent_bribe_bps.min(9_800);
     let chosen_pf = if !order.has_priority_fee_scaling() {
-        // 无价格缩放斜率：直接按净盈余的 profit_bribe_bps 比例折算 priorityFee
+        // 无价格缩放斜率：在扣留 base_gas + min_profit 后的可支配盈余内按 effective_bribe_bps 竞价
+        let available_for_bribe = base_surplus_eth.saturating_sub(
+            base_gas_cost_wei.saturating_add(min_profit_wei),
+        );
+        let max_affordable_pf =
+            u128::try_from(available_for_bribe / gas_units).unwrap_or(u128::MAX);
         let net_at_base = base_surplus_eth.saturating_sub(base_gas_cost_wei);
         compute_dynamic_priority_fee_wei(
             net_at_base,
-            DEFAULT_INTENT_GAS_UNITS,
+            expected_intent_gas,
             baseline_pf,
-            pf_cap,
-            profit_bribe_bps,
+            pf_cap.min(max_affordable_pf.max(baseline_pf)),
+            effective_bribe_bps,
         )
-    } else if pf_cap <= baseline_pf || profit_bribe_bps == 0 {
+    } else if pf_cap <= baseline_pf || effective_bribe_bps == 0 {
         baseline_pf
     } else {
-        // 存在 mpsPerPriorityFeeWei 缩放：二分搜索盈亏平衡点 pf_max，再按比例竞价
+        // 存在 mpsPerPriorityFeeWei 缩放：二分搜索满足 min_profit_wei 底线的最高可行出价 pf_max，再按高比例竞价
         let mut lo = baseline_pf;
         let mut hi = pf_cap;
-        for _ in 0..24 {
+        for _ in 0..28 {
             if hi <= lo.saturating_add(1) {
                 break;
             }
@@ -197,7 +221,7 @@ pub fn solve_intent(
                     estimate_value_in_weth(store, order.output_token, dex_out - req_out);
                 let total_gas =
                     base_gas_cost_wei.saturating_add(U256::from(mid).saturating_mul(gas_units));
-                Some(surplus_eth > total_gas)
+                Some(surplus_eth > total_gas && surplus_eth >= total_gas.saturating_add(min_profit_wei))
             })()
             .unwrap_or(false);
 
@@ -208,7 +232,7 @@ pub fn solve_intent(
             }
         }
         let excess_budget = lo.saturating_sub(baseline_pf);
-        let bid_excess = excess_budget.saturating_mul(profit_bribe_bps.min(9_000) as u128) / 10_000;
+        let bid_excess = excess_budget.saturating_mul(effective_bribe_bps as u128) / 10_000;
         baseline_pf.saturating_add(bid_excess)
     };
 
@@ -584,6 +608,58 @@ mod tests {
                 && val > U256::from(95_000_000_000_000_000u128),
             "expected ~0.1 WETH from deep pool, got {}",
             val
+        );
+    }
+
+    #[test]
+    fn test_solve_intent_high_bribe_respects_min_profit_floor() {
+        let mut store = PoolStore::new();
+        let p_v3 = address!("0000000000000000000000000000000000000070");
+        store.upsert(DexPool::UniswapV3(UniV3Pool::new(
+            p_v3,
+            WETH,
+            USDC,
+            500,
+            10,
+            get_sqrt_ratio_at_tick(0).unwrap(),
+            0,
+            1_000_000_000_000_000_000_000u128,
+        )));
+
+        let mut order = dummy_order(
+            USDC,
+            U256::from(1_000_000_000_000_000_000u128),
+            WETH,
+            U256::from(950_000_000_000_000_000u128),
+        );
+        order.outputs[0].mps_per_priority_fee_wei = U256::from(10u64);
+
+        let min_profit = U256::from(5_000_000_000_000_000u128); // 0.005 ETH 底线
+        let plan_low = solve_intent_with_min_profit(
+            &store,
+            &order,
+            500_000_000_000u128,
+            U256::from(20_000_000_000_000u128),
+            3500,
+            min_profit,
+        )
+        .unwrap();
+        let plan_high = solve_intent_with_min_profit(
+            &store,
+            &order,
+            500_000_000_000u128,
+            U256::from(20_000_000_000_000u128),
+            9000, // 90% 高竞争竞价
+            min_profit,
+        )
+        .unwrap();
+
+        assert!(plan_high.priority_fee_wei > plan_low.priority_fee_wei);
+        assert!(
+            plan_high.net_profit_eth_wei >= min_profit,
+            "90% intent bid must still preserve min_profit floor: net={} < min={}",
+            plan_high.net_profit_eth_wei,
+            min_profit
         );
     }
 }

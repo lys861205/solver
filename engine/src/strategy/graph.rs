@@ -25,7 +25,7 @@ pub struct ArbCycle {
 }
 
 /// 代币流动性图与预索引套利闭环（支持多本位币 + 旋转去重 + 按池子倒排索引）
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ArbGraph {
     pub base_tokens: Vec<Address>,
     pub cycles: Vec<ArbCycle>,
@@ -186,5 +186,101 @@ impl ArbGraph {
             }
         }
         result
+    }
+
+    /// 轻量就地同步动态费率（如 Aerodrome Slipstream `getSwapFee` 变更）：
+    /// 仅更新受影响池子关联的 `SwapHop.fee_pips` 并返回新图副本；若无任何跳费率变化则返回 `None`。
+    pub fn with_updated_pool_fees(&self, fee_updates: &HashMap<Address, u32>) -> Option<Self> {
+        if fee_updates.is_empty() {
+            return None;
+        }
+        let mut any_affected = false;
+        for addr in fee_updates.keys() {
+            if self.pool_to_cycles.contains_key(addr) {
+                any_affected = true;
+                break;
+            }
+        }
+        if !any_affected {
+            return None;
+        }
+
+        let mut next = self.clone();
+        let mut changed = false;
+        for (&pool_addr, &new_fee) in fee_updates {
+            if let Some(cycle_indices) = next.pool_to_cycles.get(&pool_addr) {
+                for &idx in cycle_indices {
+                    if let Some(cycle) = next.cycles.get_mut(idx) {
+                        for hop in &mut cycle.hops {
+                            if hop.pool_address == pool_addr && hop.fee_pips != new_fee {
+                                hop.fee_pips = new_fee;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        changed.then_some(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::base_addresses::{USDC, WETH};
+    use crate::dex::{DexPool, UniV3Pool};
+    use crate::math::v3::get_sqrt_ratio_at_tick;
+    use alloy::primitives::address;
+
+    #[test]
+    fn test_with_updated_pool_fees_syncs_affected_hops_without_rebuilding_graph() {
+        let mut store = PoolStore::new();
+        let p_aero = address!("0000000000000000000000000000000000000a01");
+        let p_uni = address!("0000000000000000000000000000000000000b02");
+        store.upsert(DexPool::UniswapV3(UniV3Pool::new_aerodrome_cl(
+            p_aero,
+            WETH,
+            USDC,
+            500,
+            100,
+            get_sqrt_ratio_at_tick(0).unwrap(),
+            0,
+            1_000_000u128,
+        )));
+        store.upsert(DexPool::UniswapV3(UniV3Pool::new(
+            p_uni,
+            WETH,
+            USDC,
+            500,
+            10,
+            get_sqrt_ratio_at_tick(0).unwrap(),
+            0,
+            1_000_000u128,
+        )));
+
+        let graph = ArbGraph::build(&store, WETH);
+        assert_eq!(graph.cycles.len(), 2);
+
+        // 费率未变化时返回 None（避免无谓克隆）
+        let mut same = HashMap::new();
+        same.insert(p_aero, 500u32);
+        assert!(graph.with_updated_pool_fees(&same).is_none());
+
+        // 费率变化后仅同步 p_aero 对应跳，不影响 p_uni
+        let mut updates = HashMap::new();
+        updates.insert(p_aero, 1250u32);
+        let updated = graph
+            .with_updated_pool_fees(&updates)
+            .expect("should produce updated graph");
+        for cycle in &updated.cycles {
+            for hop in &cycle.hops {
+                if hop.pool_address == p_aero {
+                    assert_eq!(hop.fee_pips, 1250);
+                } else {
+                    assert_eq!(hop.fee_pips, 500);
+                }
+            }
+        }
     }
 }

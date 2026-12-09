@@ -18,7 +18,7 @@ pub struct RiskConfig {
     pub max_gas_price_wei: U256,
     /// 热钱包最低 ETH 余额水位（默认 0.002 ETH）
     pub min_wallet_eth_wei: U256,
-    /// 同池子防抖冷却（默认 1500ms，避免 Base 同一 2s 区块内重复发单）
+    /// 同池子防抖冷却（默认 400ms ≈ Base 200ms 出块下的 2 个区块，避免同块/邻块重复发单）
     pub pool_debounce: Duration,
 }
 
@@ -32,7 +32,7 @@ impl Default for RiskConfig {
             max_daily_loss_wei: U256::from(10_000_000_000_000_000u128), // 0.01 ETH
             max_gas_price_wei: U256::from(5_000_000_000u64),            // 5 gwei
             min_wallet_eth_wei: U256::from(2_000_000_000_000_000u128),  // 0.002 ETH
-            pool_debounce: Duration::from_millis(1500),
+            pool_debounce: Duration::from_millis(400),
         }
     }
 }

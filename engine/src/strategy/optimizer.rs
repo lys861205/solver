@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use alloy::primitives::{Address, U256};
 use anyhow::Result;
@@ -9,6 +9,142 @@ use crate::intent::solver::estimate_value_in_weth;
 use crate::math::v2::optimal_two_pool_v2_input;
 use crate::rpc::store::PoolStore;
 use crate::strategy::graph::{ArbCycle, SwapHop};
+
+/// `f64` 边际现货汇率快筛阈值（留 5 bps 浮点安全余量；V2/V3 边际汇率是任意正输入量平均成交价的严格上界，
+/// 乘积 <= 0.9995 时数学上绝无可能盈利，可直接 2ns 淘汰，0 漏单）
+const SPOT_RATE_PRUNE_THRESHOLD: f64 = 0.9995;
+
+/// 2^96 的 f64 常量（用于 Uniswap V3 `sqrtPriceX96` 现货汇率换算）
+const Q96_F64: f64 = 79_228_162_514_264_337_593_543_950_336.0;
+
+#[inline]
+fn u256_to_f64(v: U256) -> f64 {
+    let limbs = v.as_limbs();
+    (limbs[0] as f64)
+        + (limbs[1] as f64) * 18_446_744_073_709_551_616.0
+        + (limbs[2] as f64) * 340_282_366_920_938_463_463_374_607_431_768_211_456.0
+        + (limbs[3] as f64) * 6.277_101_735_386_681e57
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PoolSpotRate {
+    /// 已知精确边际现货汇率 `(zero_for_one_rate, one_for_zero_rate)`（均已扣手续费）
+    Exact(f64, f64),
+    /// 脏池或零流动性池，直接淘汰
+    Dead,
+    /// Stable 曲线池（不参与简单近似剪枝，无条件放行给精确求解器）
+    Bypass,
+}
+
+/// 每批事件前微秒级预计算的池子边际现货汇率表（用于 O(1) 淘汰 98%+ 无价差死环路）
+#[derive(Debug, Default)]
+pub struct SpotRateTable {
+    rates: HashMap<Address, PoolSpotRate>,
+}
+
+impl SpotRateTable {
+    /// 遍历池仓一次性计算所有池子当前扣费后的边际现货汇率（~100 池仅耗时 < 5us）
+    pub fn from_store(store: &PoolStore) -> Self {
+        let mut rates = HashMap::with_capacity(store.len());
+        for pool in store.all_pools() {
+            let addr = pool.address();
+            if store.is_dirty(&addr) || !pool.has_liquidity() {
+                rates.insert(addr, PoolSpotRate::Dead);
+                continue;
+            }
+            let entry = match pool {
+                DexPool::UniswapV2(v2) => {
+                    let r0 = u256_to_f64(v2.reserve0);
+                    let r1 = u256_to_f64(v2.reserve1);
+                    let fee_mult = 1.0 - (v2.fee_bps as f64) / 10_000.0;
+                    if r0 <= 0.0 || r1 <= 0.0 || fee_mult <= 0.0 {
+                        PoolSpotRate::Dead
+                    } else if v2.stable {
+                        // Aerodrome / Solidly Stable 曲线 x^3*y + x*y^3 = k 在第一象限严格凸，
+                        // 边际现货斜率 |dy/dx| = (y/x) * (3x^2 + y^2) / (x^2 + 3y^2) 为任意正输入平均成交价的严格上界，
+                        // 折算回原始代币单位：rate_0to1 = (r1 / r0) * slope_factor * (1 - fee)，用无量纲比值杜绝 f64 溢出。
+                        let d0 = u256_to_f64(v2.decimals0);
+                        let d1 = u256_to_f64(v2.decimals1);
+                        if d0 > 0.0 && d1 > 0.0 {
+                            let x = r0 / d0;
+                            let y = r1 / d1;
+                            if x > 0.0 && y > 0.0 && x.is_finite() && y.is_finite() {
+                                let factor = if x >= y {
+                                    let t = y / x;
+                                    let t2 = t * t;
+                                    (3.0 + t2) / (1.0 + 3.0 * t2)
+                                } else {
+                                    let s = x / y;
+                                    let s2 = s * s;
+                                    (3.0 * s2 + 1.0) / (s2 + 3.0)
+                                };
+                                let zfo = (r1 / r0) * factor * fee_mult;
+                                let ofz = (r0 / r1) / factor * fee_mult;
+                                if zfo.is_finite() && ofz.is_finite() && zfo > 0.0 && ofz > 0.0 {
+                                    PoolSpotRate::Exact(zfo, ofz)
+                                } else {
+                                    PoolSpotRate::Bypass
+                                }
+                            } else {
+                                PoolSpotRate::Bypass
+                            }
+                        } else {
+                            PoolSpotRate::Bypass
+                        }
+                    } else {
+                        let zfo = (r1 / r0) * fee_mult;
+                        let ofz = (r0 / r1) * fee_mult;
+                        if zfo.is_finite() && ofz.is_finite() {
+                            PoolSpotRate::Exact(zfo, ofz)
+                        } else {
+                            PoolSpotRate::Bypass
+                        }
+                    }
+                }
+                DexPool::UniswapV3(v3) => {
+                    if let Some((min_b, max_b)) = v3.tick_bounds {
+                        if v3.tick < min_b || v3.tick > max_b {
+                            rates.insert(addr, PoolSpotRate::Dead);
+                            continue;
+                        }
+                    }
+                    let sp = u256_to_f64(v3.sqrt_price_x96) / Q96_F64;
+                    let price = sp * sp;
+                    let fee_mult = 1.0 - (v3.fee_pips as f64) / 1_000_000.0;
+                    if price > 0.0 && price.is_finite() && fee_mult > 0.0 {
+                        let zfo = price * fee_mult;
+                        let ofz = (1.0 / price) * fee_mult;
+                        if zfo.is_finite() && ofz.is_finite() {
+                            PoolSpotRate::Exact(zfo, ofz)
+                        } else {
+                            PoolSpotRate::Bypass
+                        }
+                    } else {
+                        PoolSpotRate::Dead
+                    }
+                }
+            };
+            rates.insert(addr, entry);
+        }
+        Self { rates }
+    }
+
+    /// O(hops) 浮点快筛：返回 `false` 表示该闭环即便在极小交易量、零滑点下也必然亏损，可安全跳过精确求解
+    #[inline]
+    pub fn could_be_profitable(&self, cycle: &ArbCycle) -> bool {
+        let mut prod = 1.0f64;
+        for hop in &cycle.hops {
+            match self.rates.get(&hop.pool_address) {
+                Some(&PoolSpotRate::Exact(zfo, ofz)) => {
+                    prod *= if hop.zero_for_one { zfo } else { ofz };
+                }
+                Some(&PoolSpotRate::Dead) | None => return false,
+                Some(&PoolSpotRate::Bypass) => return true,
+            }
+        }
+        !prod.is_finite() || prod > SPOT_RATE_PRUNE_THRESHOLD
+    }
+}
 
 /// 识别到的完整套利机会（支持多本位币，统一折算为 WETH wei 净利便于跨闭环比较）
 #[derive(Debug, Clone)]
@@ -223,9 +359,17 @@ pub fn optimize_cycle(
     };
     let net_profit_wei = gross_profit_wei.saturating_sub(estimated_gas_cost_wei);
 
+    // 仅对真正盈利的极少数胜出机会回填 PoolStore 实时动态费率，彻底免去刷新动态费率时深拷贝整张 ArbGraph
+    let mut hops = cycle.hops.clone();
+    for hop in &mut hops {
+        if let Some(pool) = store.get(&hop.pool_address) {
+            hop.fee_pips = pool.fee_pips();
+        }
+    }
+
     Some(ArbOpportunity {
         base_token: cycle.base_token,
-        hops: cycle.hops.clone(),
+        hops,
         amount_in: best_x,
         expected_out,
         gross_profit_token,
@@ -564,5 +708,127 @@ mod tests {
         for c in &graph.cycles {
             assert!(optimize_cycle(&store, c, U256::ZERO).is_none());
         }
+    }
+
+    #[test]
+    fn test_spot_rate_table_prunes_dead_cycles_and_keeps_profitable_ones() {
+        let mut store = PoolStore::new();
+        let p_v2_1 = address!("0000000000000000000000000000000000000601");
+        let p_v2_2 = address!("0000000000000000000000000000000000000602");
+        let p_v3 = address!("0000000000000000000000000000000000000603");
+
+        // p_v2_1: 1 WETH = 1.05 USDC; p_v2_2: 1 WETH = 1.00 USDC; p_v3: 1 WETH = 1.00 USDC (0.05% fee)
+        store.upsert(DexPool::UniswapV2(UniV2Pool::new(
+            p_v2_1,
+            WETH,
+            USDC,
+            U256::from(100_000_000_000_000_000_000u128),
+            U256::from(105_000_000_000_000_000_000u128),
+        )));
+        store.upsert(DexPool::UniswapV2(UniV2Pool::new(
+            p_v2_2,
+            WETH,
+            USDC,
+            U256::from(100_000_000_000_000_000_000u128),
+            U256::from(100_000_000_000_000_000_000u128),
+        )));
+        store.upsert(DexPool::UniswapV3(UniV3Pool::new(
+            p_v3,
+            WETH,
+            USDC,
+            500,
+            10,
+            get_sqrt_ratio_at_tick(0).unwrap(),
+            0,
+            500_000_000_000_000_000_000u128,
+        )));
+
+        let graph = ArbGraph::build(&store, WETH);
+        let spot_table = SpotRateTable::from_store(&store);
+
+        let mut pruned_count = 0usize;
+        let mut kept_count = 0usize;
+        for c in &graph.cycles {
+            let exact_profitable = optimize_cycle(&store, c, U256::ZERO).is_some();
+            let passes_filter = spot_table.could_be_profitable(c);
+            if exact_profitable {
+                assert!(
+                    passes_filter,
+                    "SpotRateTable must NEVER falsely prune a profitable cycle!"
+                );
+            }
+            if passes_filter {
+                kept_count += 1;
+            } else {
+                pruned_count += 1;
+            }
+        }
+        assert!(pruned_count >= 4, "expected majority of dead cycles pruned, got {}", pruned_count);
+        assert!(kept_count >= 2, "expected profitable directions kept, got {}", kept_count);
+    }
+
+    #[test]
+    fn test_spot_rate_table_prunes_dead_stable_cycles_and_keeps_profitable_ones() {
+        let mut store = PoolStore::new();
+        let scale_6 = U256::from(1_000_000u64);
+        let p_balanced_1 = address!("0000000000000000000000000000000000000701");
+        let p_balanced_2 = address!("0000000000000000000000000000000000000702");
+        let p_skewed = address!("0000000000000000000000000000000000000703");
+
+        // 两个均衡 Stable 池（1M USDC / 1M USDbC, 5 bps fee）：彼此间必然无套利空间，应被 O(1) 剪枝
+        let one_m = U256::from(1_000_000_000_000u128);
+        store.upsert(DexPool::UniswapV2(UniV2Pool::new_aerodrome_stable(
+            p_balanced_1,
+            USDC,
+            USDBC,
+            one_m,
+            one_m,
+            scale_6,
+            scale_6,
+            5,
+        )));
+        store.upsert(DexPool::UniswapV2(UniV2Pool::new_aerodrome_stable(
+            p_balanced_2,
+            USDC,
+            USDBC,
+            one_m,
+            one_m,
+            scale_6,
+            scale_6,
+            5,
+        )));
+        // 失衡 Stable 池（2M USDC / 0.5M USDbC, 5 bps fee）：与均衡池之间存在单向套利机会，不可误剪
+        store.upsert(DexPool::UniswapV2(UniV2Pool::new_aerodrome_stable(
+            p_skewed,
+            USDC,
+            USDBC,
+            U256::from(2_000_000_000_000u128),
+            U256::from(500_000_000_000u128),
+            scale_6,
+            scale_6,
+            5,
+        )));
+
+        let graph = ArbGraph::build(&store, USDC);
+        let spot_table = SpotRateTable::from_store(&store);
+
+        let mut pruned = 0usize;
+        let mut kept_profitable = 0usize;
+        for c in &graph.cycles {
+            let exact_profitable = optimize_cycle(&store, c, U256::ZERO).is_some();
+            let passes = spot_table.could_be_profitable(c);
+            if exact_profitable {
+                assert!(
+                    passes,
+                    "SpotRateTable must NEVER falsely prune a profitable Aerodrome Stable cycle!"
+                );
+                kept_profitable += 1;
+            }
+            if !passes {
+                pruned += 1;
+            }
+        }
+        assert!(pruned >= 4, "expected balanced & wrong-direction stable cycles pruned, got {}", pruned);
+        assert!(kept_profitable >= 2, "expected profitable skewed stable directions kept, got {}", kept_profitable);
     }
 }

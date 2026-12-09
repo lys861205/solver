@@ -3,7 +3,7 @@ use anyhow::{bail, Result};
 use std::collections::BTreeMap;
 
 use crate::dex::{DexProtocol, Pool};
-use crate::math::v3::simulate_v3_swap_exact_in_bounded;
+use crate::math::v3::{simulate_v3_swap_exact_in_bounded, MAX_TICK, MIN_TICK};
 
 #[derive(Debug, Clone)]
 pub struct UniV3Pool {
@@ -21,6 +21,8 @@ pub struct UniV3Pool {
     pub ticks: BTreeMap<i32, i128>,
     /// 已从链上加载的已知安全 Tick 窗口边界 `(min_loaded_tick, max_loaded_tick)`
     pub tick_bounds: Option<(i32, i32)>,
+    /// 上次加载 Tick 窗口时的中心参考 Tick（用于左右两侧独立计算漂移余量，防止非对称窗口死循环刷新）
+    pub tick_bounds_anchor: Option<i32>,
 }
 
 impl UniV3Pool {
@@ -47,6 +49,7 @@ impl UniV3Pool {
             liquidity,
             ticks: BTreeMap::new(),
             tick_bounds: None,
+            tick_bounds_anchor: None,
         }
     }
 
@@ -75,6 +78,7 @@ impl UniV3Pool {
             liquidity,
             ticks: BTreeMap::new(),
             tick_bounds: None,
+            tick_bounds_anchor: None,
         }
     }
 
@@ -105,8 +109,14 @@ impl UniV3Pool {
 
     /// 设置已加载的安全 Tick 边界窗口（由链上 loader / 热补拉调用）
     pub fn set_tick_bounds(&mut self, min_tick: i32, max_tick: i32) {
+        self.set_tick_bounds_with_anchor(min_tick, max_tick, self.tick);
+    }
+
+    /// 设置已加载的安全 Tick 边界窗口并记录刷新时的中心锚点 Tick
+    pub fn set_tick_bounds_with_anchor(&mut self, min_tick: i32, max_tick: i32, anchor_tick: i32) {
         if min_tick <= max_tick {
             self.tick_bounds = Some((min_tick, max_tick));
+            self.tick_bounds_anchor = Some(anchor_tick.clamp(min_tick, max_tick));
         }
     }
 
@@ -116,17 +126,54 @@ impl UniV3Pool {
         self.set_tick_bounds(bounds.0, bounds.1);
     }
 
+    /// 合并/更新后台热补拉的新 Tick 集合与边界，并显式指定本次刷新所围绕的锚点 Tick
+    pub fn apply_refreshed_ticks_at(
+        &mut self,
+        fresh_ticks: BTreeMap<i32, i128>,
+        bounds: (i32, i32),
+        anchor_tick: i32,
+    ) {
+        self.ticks = fresh_ticks;
+        self.set_tick_bounds_with_anchor(bounds.0, bounds.1, anchor_tick);
+    }
+
     /// 判断当前 Tick 是否已接近或越出已加载边界，需要触发后台热补拉
+    ///
+    /// 左右两侧分别基于刷新锚点到各自边界的独立跨度计算预警余量：
+    /// 即使单侧 LP 密集导致边界较近、另一侧稀疏导致边界极远，也不会因为总 `span / 5` 失真而刚刷新完就死循环重刷。
     pub fn needs_tick_refresh(&self) -> bool {
         let Some((min_b, max_b)) = self.tick_bounds else {
             return false;
         };
-        if self.tick <= min_b || self.tick >= max_b {
+        if (min_b > MIN_TICK && self.tick <= min_b) || (max_b < MAX_TICK && self.tick >= max_b) {
             return true;
         }
-        let span = max_b.saturating_sub(min_b);
-        let margin = (span / 5).max(self.tick_spacing.saturating_mul(4));
-        (self.tick - min_b) <= margin || (max_b - self.tick) <= margin
+
+        let anchor = self
+            .tick_bounds_anchor
+            .unwrap_or_else(|| min_b.saturating_add(max_b.saturating_sub(min_b) / 2));
+
+        if self.tick < anchor && min_b > MIN_TICK {
+            let left_span = anchor.saturating_sub(min_b);
+            let left_margin = (left_span / 3)
+                .max(self.tick_spacing.saturating_mul(2))
+                .min(left_span / 2);
+            if left_margin > 0 && self.tick.saturating_sub(min_b) <= left_margin {
+                return true;
+            }
+        }
+
+        if self.tick > anchor && max_b < MAX_TICK {
+            let right_span = max_b.saturating_sub(anchor);
+            let right_margin = (right_span / 3)
+                .max(self.tick_spacing.saturating_mul(2))
+                .min(right_span / 2);
+            if right_margin > 0 && max_b.saturating_sub(self.tick) <= right_margin {
+                return true;
+            }
+        }
+
+        false
     }
 
     /// 响应链上 V3 `Swap` 事件增量更新价格、活跃流动性与当前 Tick
@@ -276,5 +323,40 @@ mod tests {
             amount_in,
             final_out
         );
+    }
+
+    #[test]
+    fn test_needs_tick_refresh_handles_asymmetric_window_without_looping() {
+        let mut pool = UniV3Pool::new(
+            address!("0000000000000000000000000000000000000003"),
+            WETH,
+            USDC,
+            10_000,
+            200,
+            get_sqrt_ratio_at_tick(274_332).unwrap(),
+            274_332,
+            1_000_000u128,
+        );
+        // 真实实盘场景：左侧 LP 密集（仅 6,732 ticks），右侧稀疏（83,868 ticks）
+        // 旧逻辑 span/5 = 18,120 > 6,732 会导致刚刷新完立刻死循环触发刷新
+        pool.apply_refreshed_ticks_at(BTreeMap::new(), (267_600, 358_200), 274_332);
+        assert!(
+            !pool.needs_tick_refresh(),
+            "freshly refreshed asymmetric window must not immediately re-trigger"
+        );
+
+        // 价格小幅震荡（向右 +22 或向左 -500）都不应触发刷新
+        pool.tick = 274_354;
+        assert!(!pool.needs_tick_refresh());
+        pool.tick = 273_832;
+        assert!(!pool.needs_tick_refresh());
+
+        // 价格真正向左大幅漂移消耗掉 >2/3 左侧余量（274332 -> 269800，距 min_bound=267600 仅剩 2200 <= 6732/3）
+        pool.tick = 269_800;
+        assert!(pool.needs_tick_refresh());
+
+        // 越过左边界必须触发刷新
+        pool.tick = 267_600;
+        assert!(pool.needs_tick_refresh());
     }
 }

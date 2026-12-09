@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
 
+use alloy::eips::BlockId;
 use alloy::primitives::{aliases::I24, aliases::U24, Address, Bytes, U256};
 use alloy::providers::Provider;
 use alloy::sol_types::SolCall;
 use anyhow::Result;
+use futures_util::stream::{self, StreamExt};
 use tracing::{debug, info, warn};
 
 use crate::config::base_addresses::{
@@ -29,11 +32,38 @@ const PANCAKE_V3_FEE_TIERS: [u32; 4] = [100, 500, 2500, 10_000];
 /// Aerodrome Slipstream 标准 TickSpacing 档位（涵盖稳定币 1、主流币 50/100/200 及高波动 2000）
 const AERO_CL_TICK_SPACINGS: [i32; 5] = [1, 50, 100, 200, 2000];
 
-/// 每个 V3/Slipstream 池在当前 Tick 左右两侧各最多加载的已初始化 Tick 数（共最多 32 个，覆盖绝大多数套利深度）
-const MAX_TICKS_PER_SIDE: usize = 16;
+/// 按集中流动性 `tick_spacing` 动态返回 `(单侧最大加载初始化 Tick 数, bitmap word 扫描半径)`：
+/// - 窄间距活跃池（tick_spacing=1/10，如 WETH/USDC 0.05% 与稳定币 0.01%）LP 挂单极密集，需更宽窗口避免频繁撞边界漏单；
+/// - 宽间距池（tick_spacing=200/2000）单跳价差已很大，32 档/侧即可覆盖极深流动性。
+#[inline]
+pub fn tick_window_params_for_spacing(tick_spacing: i32) -> (usize, i16) {
+    if tick_spacing <= 1 {
+        (64, 2) // 5 words (±2) & 最多 64 ticks/side（128 total）
+    } else if tick_spacing <= 10 {
+        (48, 1) // 3 words (±1) & 最多 48 ticks/side（96 total）
+    } else if tick_spacing <= 100 {
+        (40, 1) // 3 words (±1) & 最多 40 ticks/side（80 total）
+    } else {
+        (32, 1) // 3 words (±1) & 最多 32 ticks/side（64 total）
+    }
+}
+
+/// 生成以 `center_word` 为中心、半径 `word_radius` 的有序去重 `tickBitmap` word 列表
+fn build_bitmap_word_window(center_word: i16, word_radius: i16) -> Vec<i16> {
+    let mut words = Vec::with_capacity((word_radius as usize) * 2 + 1);
+    for delta in -word_radius..=word_radius {
+        let w = center_word.saturating_add(delta);
+        if words.last().copied() != Some(w) {
+            words.push(w);
+        }
+    }
+    words
+}
 
 /// Multicall3 单批子调用上限（兼顾公共 RPC gas limit 与请求体积）
 const MULTICALL_CHUNK_SIZE: usize = 120;
+/// Multicall3 分片最大并发数（把 43s 串行启动压缩到 ~3-5s，同时避免触发公共 RPC 429 限流）
+const MULTICALL_CONCURRENCY: usize = 8;
 
 /// V2/AeroV2 过滤尘埃池的最低 WETH 储备（0.05 ETH）与最低 6 位稳定币储备（100 USDC/USDbC/EURC）
 const MIN_V2_WETH_RESERVE: u128 = 50_000_000_000_000_000;
@@ -51,21 +81,70 @@ fn mc_call(target: Address, call_data: Vec<u8>) -> IMulticall3::Call3 {
     }
 }
 
-/// 分片执行 Multicall3 `aggregate3`（单批最多 `MULTICALL_CHUNK_SIZE` 个子调用，任意子调用 revert 不影响整批）
-pub async fn multicall3_aggregate<P: Provider>(
+#[inline]
+fn is_block_not_ready_err(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("header not found")
+        || lower.contains("block not found")
+        || lower.contains("unknown block")
+        || lower.contains("missing trie node")
+        || lower.contains("beyond current head")
+}
+
+/// 并发分片执行 Multicall3 `aggregate3`，支持锚定单一 `BlockId` 保证跨批状态原子一致并保持结果严格保序
+pub async fn multicall3_aggregate_at_block<P: Provider + Clone>(
     provider: &P,
     calls: Vec<IMulticall3::Call3>,
+    block_id: Option<BlockId>,
 ) -> Result<Vec<IMulticall3::Result>> {
     if calls.is_empty() {
         return Ok(Vec::new());
     }
-    let mc = IMulticall3::new(MULTICALL3, provider);
-    let mut results = Vec::with_capacity(calls.len());
-    for chunk in calls.chunks(MULTICALL_CHUNK_SIZE) {
-        let batch_res = mc.aggregate3(chunk.to_vec()).call().await?;
-        results.extend(batch_res);
+
+    let chunks: Vec<Vec<IMulticall3::Call3>> = calls
+        .chunks(MULTICALL_CHUNK_SIZE)
+        .map(|c| c.to_vec())
+        .collect();
+
+    let total_len = calls.len();
+    let chunk_results: Vec<Result<Vec<IMulticall3::Result>>> = stream::iter(chunks)
+        .map(|chunk| {
+            let prov = provider.clone();
+            async move {
+                let mc = IMulticall3::new(MULTICALL3, &prov);
+                let first = match block_id {
+                    Some(bid) => mc.aggregate3(chunk.clone()).block(bid).call().await,
+                    None => mc.aggregate3(chunk.clone()).call().await,
+                };
+                match first {
+                    Ok(res) => Ok(res),
+                    Err(e) if block_id.is_some() && is_block_not_ready_err(&e.to_string()) => {
+                        // 负载均衡 RPC 副本偶发落后 1 块时短暂停顿 150ms 后在同块重试一次
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        let bid = block_id.unwrap();
+                        mc.aggregate3(chunk).block(bid).call().await.map_err(Into::into)
+                    }
+                    Err(e) => Err(e.into()),
+                }
+            }
+        })
+        .buffered(MULTICALL_CONCURRENCY)
+        .collect()
+        .await;
+
+    let mut results = Vec::with_capacity(total_len);
+    for res in chunk_results {
+        results.extend(res?);
     }
     Ok(results)
+}
+
+/// 分片并发执行 Multicall3 `aggregate3`（默认最新块）
+pub async fn multicall3_aggregate<P: Provider + Clone>(
+    provider: &P,
+    calls: Vec<IMulticall3::Call3>,
+) -> Result<Vec<IMulticall3::Result>> {
+    multicall3_aggregate_at_block(provider, calls, None).await
 }
 
 /// 查询 Base 官方 OP Stack `GasPriceOracle.getL1Fee` 实时估算典型套利交易的 L1 数据费（wei）
@@ -106,7 +185,7 @@ fn is_viable_v3_pool(pool: &UniV3Pool) -> bool {
 }
 
 /// 通过 Multicall3 一次性批量刷新所有 Aerodrome Slipstream 池子的真实生效动态费率（CLFactory.getSwapFee）
-pub async fn refresh_aerodrome_cl_fees<P: Provider>(
+pub async fn refresh_aerodrome_cl_fees<P: Provider + Clone>(
     provider: &P,
     pool_addresses: &[Address],
 ) -> Vec<(Address, u32)> {
@@ -179,12 +258,18 @@ enum DiscoveredKind {
     SushiV3 { fee_pips: u32 },
 }
 
-/// 通过 Multicall3 批量拉取白名单代币对对应的活跃池子与 V3/CL 周边 Tick 深度（将数百次串行 RPC 压缩至 ~10 次）
-pub async fn load_initial_pools<P: Provider>(
+/// Phase 1 工厂发现得到的池子句柄（地址在链上永久不可变，可先用于 WS 订阅再拍取块高锚定状态快照）
+#[derive(Debug, Clone, Copy)]
+pub struct DiscoveredPool {
+    pub address: Address,
+    kind: DiscoveredKind,
+}
+
+/// Phase 1：通过并发 Multicall3 批量发现白名单代币对在各 DEX 工厂的池子地址
+pub async fn discover_pools<P: Provider + Clone>(
     provider: &P,
     token_pairs: &[(Address, Address)],
-) -> Result<PoolStore> {
-    // -------------------- Phase 1: 批量工厂发现（Factory.getPair / getPool） --------------------
+) -> Result<Vec<DiscoveredPool>> {
     let mut discovery_meta: Vec<DiscoveredKind> = Vec::new();
     let mut discovery_calls: Vec<IMulticall3::Call3> = Vec::new();
 
@@ -275,7 +360,7 @@ pub async fn load_initial_pools<P: Provider>(
 
     let discovery_results = multicall3_aggregate(provider, discovery_calls).await?;
     let mut seen_pools: HashSet<Address> = HashSet::new();
-    let mut discovered_pools: Vec<(Address, DiscoveredKind)> = Vec::new();
+    let mut discovered_pools: Vec<DiscoveredPool> = Vec::new();
 
     for (kind, res) in discovery_meta.into_iter().zip(discovery_results.into_iter()) {
         if !res.success || res.returnData.len() < 32 {
@@ -299,16 +384,28 @@ pub async fn load_initial_pools<P: Provider>(
         };
         if let Some(addr) = addr_opt {
             if !addr.is_zero() && seen_pools.insert(addr) {
-                discovered_pools.push((addr, kind));
+                discovered_pools.push(DiscoveredPool { address: addr, kind });
             }
         }
     }
 
-    // -------------------- Phase 2: 批量拉取所有池子核心状态（Reserves / slot0 / liquidity） --------------------
+    Ok(discovered_pools)
+}
+
+/// Phase 2 + Phase 3：锚定单一链上块高 `snapshot_block`，并发拉取全部池子状态（Reserves/slot0/liquidity）与 V3/CL 周边 Tick 深度，
+/// 返回 `(PoolStore, snapshot_block)` 供 WS 缓冲日志精确重放（彻底消灭跨块不一致与启动盲窗）。
+pub async fn load_pools_snapshot_from_discovered<P: Provider + Clone>(
+    provider: &P,
+    discovered_pools: &[DiscoveredPool],
+) -> Result<(PoolStore, u64)> {
+    let snapshot_block = provider.get_block_number().await?;
+    let pin_block = Some(BlockId::number(snapshot_block));
+
+    // -------------------- Phase 2: 并发拉取所有池子核心状态（锚定 snapshot_block） --------------------
     let mut state_calls: Vec<IMulticall3::Call3> = Vec::new();
     let mut state_spans: Vec<(Address, DiscoveredKind, usize, usize)> = Vec::new();
 
-    for &(addr, kind) in &discovered_pools {
+    for &DiscoveredPool { address: addr, kind } in discovered_pools {
         let start = state_calls.len();
         match kind {
             DiscoveredKind::UniV2 => {
@@ -353,7 +450,7 @@ pub async fn load_initial_pools<P: Provider>(
         state_spans.push((addr, kind, start, state_calls.len()));
     }
 
-    let state_results = multicall3_aggregate(provider, state_calls).await?;
+    let state_results = multicall3_aggregate_at_block(provider, state_calls, pin_block).await?;
     let mut store = PoolStore::new();
     let mut v3_tick_targets: Vec<(Address, DexProtocol, i32, i32)> = Vec::new();
 
@@ -555,40 +652,52 @@ pub async fn load_initial_pools<P: Provider>(
         }
     }
 
-    // -------------------- Phase 3: Multicall3 批量拉取全部 V3/CL 池周边 TickBitmap 与 ticks() --------------------
+    // -------------------- Phase 3: 并发 Multicall3 批量拉取全部 V3/CL 池周边 TickBitmap 与 ticks()（同块锚定） --------------------
     if !v3_tick_targets.is_empty() {
-        if let Err(e) = batch_load_v3_ticks_multicall(provider, &mut store, &v3_tick_targets).await
+        if let Err(e) =
+            batch_load_v3_ticks_multicall(provider, &mut store, &v3_tick_targets, pin_block).await
         {
             warn!(error = %e, "Batch Multicall3 V3 tick loading partially failed");
         }
     }
 
     info!(
+        snapshot_block,
         total_pools = store.len(),
         v3_cl_pools = v3_tick_targets.len(),
-        "Initial Multicall3 pool sync completed (Uniswap + Aerodrome + PancakeV3 + SushiV3)"
+        "Concurrent block-pinned Multicall3 pool snapshot completed (Uniswap + Aerodrome + PancakeV3 + SushiV3)"
     );
+    Ok((store, snapshot_block))
+}
+
+/// 一步完成白名单池发现与块高锚定快照拉取（向后兼容入口）
+pub async fn load_initial_pools<P: Provider + Clone>(
+    provider: &P,
+    token_pairs: &[(Address, Address)],
+) -> Result<PoolStore> {
+    let discovered = discover_pools(provider, token_pairs).await?;
+    let (store, _) = load_pools_snapshot_from_discovered(provider, &discovered).await?;
     Ok(store)
 }
 
-/// 通过 Multicall3 两阶段批量加载一组 V3/CL 池子的周边 Tick 深度与安全边界
-async fn batch_load_v3_ticks_multicall<P: Provider>(
+/// 通过并发 Multicall3 两阶段批量加载一组 V3/CL 池子的周边 Tick 深度与安全边界（支持块高锚定）
+async fn batch_load_v3_ticks_multicall<P: Provider + Clone>(
     provider: &P,
     store: &mut PoolStore,
     targets: &[(Address, DexProtocol, i32, i32)],
+    block_id: Option<BlockId>,
 ) -> Result<()> {
-    // Stage 3a: 批量查所有池子的 left/center/right 3 个 tickBitmap word
+    // Stage 3a: 按 tick_spacing 动态扫描周边 3~5 个 tickBitmap word
     let mut bitmap_calls = Vec::with_capacity(targets.len() * 3);
     let mut bitmap_meta = Vec::with_capacity(targets.len());
 
     for &(addr, proto, tick_spacing, current_tick) in targets {
         let compressed = current_tick.div_euclid(tick_spacing);
         let center_word = (compressed >> 8) as i16;
-        let left_word = center_word.saturating_sub(1);
-        let right_word = center_word.saturating_add(1);
-        let words = [left_word, center_word, right_word];
+        let (max_per_side, word_radius) = tick_window_params_for_spacing(tick_spacing);
+        let words = build_bitmap_word_window(center_word, word_radius);
         let start = bitmap_calls.len();
-        for w in words {
+        for &w in &words {
             let call_data = match proto {
                 DexProtocol::AerodromeSlipstream => {
                     IAerodromeCLPool::tickBitmapCall { wordPosition: w }.abi_encode()
@@ -597,20 +706,29 @@ async fn batch_load_v3_ticks_multicall<P: Provider>(
             };
             bitmap_calls.push(mc_call(addr, call_data));
         }
-        bitmap_meta.push((addr, proto, tick_spacing, current_tick, left_word, center_word, right_word, start));
+        bitmap_meta.push((
+            addr,
+            proto,
+            tick_spacing,
+            current_tick,
+            center_word,
+            max_per_side,
+            words,
+            start,
+        ));
     }
 
-    let bitmap_results = multicall3_aggregate(provider, bitmap_calls).await?;
+    let bitmap_results = multicall3_aggregate_at_block(provider, bitmap_calls, block_id).await?;
 
-    // Stage 3b: 解码全部 bitmap 并合并所有 ticks(int24) 查询进下一批 Multicall3
+    // Stage 3b: 解码全部 bitmap 并合并所有 ticks(int24) 查询进下一批并发 Multicall3
     let mut tick_calls: Vec<IMulticall3::Call3> = Vec::new();
-    let mut pool_tick_spans: Vec<(Address, DexProtocol, (i32, i32), Vec<i32>, usize)> = Vec::new();
+    let mut pool_tick_spans: Vec<(Address, DexProtocol, i32, (i32, i32), Vec<i32>, usize)> =
+        Vec::new();
 
-    for (addr, proto, tick_spacing, current_tick, left_word, center_word, right_word, start) in
+    for (addr, proto, tick_spacing, current_tick, center_word, max_per_side, words, start) in
         bitmap_meta
     {
-        let words = [left_word, center_word, right_word];
-        let mut bitmaps = Vec::with_capacity(3);
+        let mut bitmaps = Vec::with_capacity(words.len());
         for (offset, &w) in words.iter().enumerate() {
             let r = &bitmap_results[start + offset];
             if r.success {
@@ -628,11 +746,10 @@ async fn batch_load_v3_ticks_multicall<P: Provider>(
 
         let (target_ticks, bounds) = select_nearby_ticks_and_bounds(
             bitmaps,
-            left_word,
             center_word,
-            right_word,
             tick_spacing,
             current_tick,
+            max_per_side,
         );
 
         let span_start = tick_calls.len();
@@ -650,12 +767,12 @@ async fn batch_load_v3_ticks_multicall<P: Provider>(
             tick_calls.push(mc_call(addr, call_data));
             valid_ticks.push(t);
         }
-        pool_tick_spans.push((addr, proto, bounds, valid_ticks, span_start));
+        pool_tick_spans.push((addr, proto, current_tick, bounds, valid_ticks, span_start));
     }
 
-    let tick_results = multicall3_aggregate(provider, tick_calls).await?;
+    let tick_results = multicall3_aggregate_at_block(provider, tick_calls, block_id).await?;
 
-    for (addr, proto, bounds, valid_ticks, span_start) in pool_tick_spans {
+    for (addr, proto, current_tick, bounds, valid_ticks, span_start) in pool_tick_spans {
         let mut fresh_ticks = BTreeMap::new();
         for (idx, &t) in valid_ticks.iter().enumerate() {
             let r = &tick_results[span_start + idx];
@@ -681,7 +798,7 @@ async fn batch_load_v3_ticks_multicall<P: Provider>(
             }
         }
         if let Some(DexPool::UniswapV3(v3)) = store.get_mut(&addr) {
-            v3.apply_refreshed_ticks(fresh_ticks, bounds);
+            v3.apply_refreshed_ticks_at(fresh_ticks, bounds, current_tick);
         }
     }
 
@@ -713,8 +830,8 @@ pub fn extract_initialized_ticks_from_bitmap(
     ticks
 }
 
-/// 运行时热补拉指定 V3 / Aerodrome Slipstream 池当前 Tick 周边的初始化 Tick 深度与安全边界（基于 Multicall3，仅 2 次 RPC）
-pub async fn refresh_v3_pool_ticks<P: Provider>(
+/// 运行时热补拉指定 V3 / Aerodrome Slipstream 池当前 Tick 周边的初始化 Tick 深度与安全边界（基于并发 Multicall3，仅 2 次 RPC）
+pub async fn refresh_v3_pool_ticks<P: Provider + Clone>(
     provider: &P,
     protocol: DexProtocol,
     pool_address: Address,
@@ -723,9 +840,8 @@ pub async fn refresh_v3_pool_ticks<P: Provider>(
 ) -> Result<(BTreeMap<i32, i128>, (i32, i32))> {
     let compressed = current_tick.div_euclid(tick_spacing);
     let center_word = (compressed >> 8) as i16;
-    let left_word = center_word.saturating_sub(1);
-    let right_word = center_word.saturating_add(1);
-    let words = [left_word, center_word, right_word];
+    let (max_per_side, word_radius) = tick_window_params_for_spacing(tick_spacing);
+    let words = build_bitmap_word_window(center_word, word_radius);
 
     let bitmap_calls: Vec<IMulticall3::Call3> = words
         .iter()
@@ -741,7 +857,7 @@ pub async fn refresh_v3_pool_ticks<P: Provider>(
         .collect();
 
     let bm_res = multicall3_aggregate(provider, bitmap_calls).await?;
-    let mut bitmaps = Vec::with_capacity(3);
+    let mut bitmaps = Vec::with_capacity(words.len());
     for (&w, r) in words.iter().zip(bm_res.iter()) {
         if r.success {
             let decoded = match protocol {
@@ -758,11 +874,10 @@ pub async fn refresh_v3_pool_ticks<P: Provider>(
 
     let (target_ticks, bounds) = select_nearby_ticks_and_bounds(
         bitmaps,
-        left_word,
         center_word,
-        right_word,
         tick_spacing,
         current_tick,
+        max_per_side,
     );
 
     let mut valid_ticks = Vec::with_capacity(target_ticks.len());
@@ -809,31 +924,45 @@ pub async fn refresh_v3_pool_ticks<P: Provider>(
     Ok((fresh_ticks, bounds))
 }
 
-/// 根据 3 个 bitmap word 结果筛选目标 Tick 并计算精确安全边界（供 UniV3 与 AeroCL 共用）
+/// 根据多 word `tickBitmap` 结果筛选目标 Tick 并计算连续已覆盖的精确安全边界（供 UniV3 与 AeroCL 共用）
 fn select_nearby_ticks_and_bounds(
     bitmaps: Vec<Option<(i16, U256)>>,
-    left_word: i16,
     center_word: i16,
-    right_word: i16,
     tick_spacing: i32,
     current_tick: i32,
+    max_ticks_per_side: usize,
 ) -> (Vec<i32>, (i32, i32)) {
-    let mut left_word_ok = false;
-    let mut right_word_ok = false;
+    let mut ok_words: HashSet<i16> = HashSet::new();
     let mut all_ticks = Vec::new();
     for item in bitmaps.into_iter().flatten() {
-        if item.0 == left_word {
-            left_word_ok = true;
-        }
-        if item.0 == right_word {
-            right_word_ok = true;
-        }
+        ok_words.insert(item.0);
         all_ticks.extend(extract_initialized_ticks_from_bitmap(
             item.0,
             item.1,
             tick_spacing,
         ));
     }
+
+    // 仅采信从 center_word 向两侧连续成功读取的 word 边界，防止中间某 word 失败造成安全边界虚大
+    let mut min_contiguous_word = center_word;
+    while min_contiguous_word > i16::MIN && ok_words.contains(&(min_contiguous_word - 1)) {
+        min_contiguous_word -= 1;
+    }
+    let mut max_contiguous_word = center_word;
+    while max_contiguous_word < i16::MAX && ok_words.contains(&(max_contiguous_word + 1)) {
+        max_contiguous_word += 1;
+    }
+
+    let min_word_tick = (min_contiguous_word as i32)
+        .saturating_mul(256)
+        .saturating_mul(tick_spacing);
+    let max_word_tick = ((max_contiguous_word as i32)
+        .saturating_add(1)
+        .saturating_mul(256)
+        .saturating_sub(1))
+    .saturating_mul(tick_spacing);
+
+    all_ticks.retain(|&t| t >= min_word_tick && t <= max_word_tick);
     all_ticks.sort_unstable();
     all_ticks.dedup();
 
@@ -842,26 +971,24 @@ fn select_nearby_ticks_and_bounds(
         .copied()
         .filter(|&t| t <= current_tick)
         .rev()
-        .take(MAX_TICKS_PER_SIDE)
+        .take(max_ticks_per_side)
         .collect();
     let right_ticks: Vec<i32> = all_ticks
         .iter()
         .copied()
         .filter(|&t| t > current_tick)
-        .take(MAX_TICKS_PER_SIDE)
+        .take(max_ticks_per_side)
         .collect();
 
-    let min_bound_raw = if left_ticks.len() == MAX_TICKS_PER_SIDE {
+    let min_bound_raw = if left_ticks.len() == max_ticks_per_side {
         *left_ticks.last().unwrap_or(&current_tick)
     } else {
-        let w = if left_word_ok { left_word } else { center_word } as i32;
-        w.saturating_mul(256).saturating_mul(tick_spacing)
+        min_word_tick
     };
-    let max_bound_raw = if right_ticks.len() == MAX_TICKS_PER_SIDE {
+    let max_bound_raw = if right_ticks.len() == max_ticks_per_side {
         *right_ticks.last().unwrap_or(&current_tick)
     } else {
-        let w = if right_word_ok { right_word } else { center_word } as i32;
-        (w.saturating_add(1).saturating_mul(256).saturating_sub(1)).saturating_mul(tick_spacing)
+        max_word_tick
     };
     let min_bound = min_bound_raw.clamp(MIN_TICK, current_tick);
     let max_bound = max_bound_raw.clamp(current_tick, MAX_TICK);
@@ -886,5 +1013,27 @@ mod tests {
         let bm_neg = U256::from(1u64) << 255;
         let ticks_neg = extract_initialized_ticks_from_bitmap(-1, bm_neg, 10);
         assert_eq!(ticks_neg, vec![-10]);
+    }
+
+    #[test]
+    fn test_tick_window_scales_by_spacing_and_respects_contiguous_word_bounds() {
+        assert_eq!(tick_window_params_for_spacing(1), (64, 2));
+        assert_eq!(tick_window_params_for_spacing(10), (48, 1));
+        assert_eq!(tick_window_params_for_spacing(60), (40, 1));
+        assert_eq!(tick_window_params_for_spacing(200), (32, 1));
+
+        // 模拟 tick_spacing=1 的 5-word 窗口：word -2 成功、word -1 缺失（RPC 失败）、word 0/1/2 成功
+        // 连续左边界必须止步于 word 0（不可越过缺失的 word -1 误用 word -2），右边界可扩展至 word 2
+        let bitmaps = vec![
+            Some((-2, U256::from(1u64))), // 孤立远端 word，应被安全忽略
+            None,                         // word -1 缺失
+            Some((0, U256::from(1u64) << 10)),
+            Some((1, U256::from(1u64) << 5)),
+            Some((2, U256::ZERO)),
+        ];
+        let (ticks, (min_b, max_b)) = select_nearby_ticks_and_bounds(bitmaps, 0, 1, 10, 64);
+        assert_eq!(min_b, 0); // word 0 起点
+        assert_eq!(max_b, 3 * 256 - 1); // word 2 终点 (767)
+        assert_eq!(ticks, vec![10, 256 + 5]);
     }
 }

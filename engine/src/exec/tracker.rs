@@ -41,6 +41,8 @@ pub enum RevertReason {
     CompetitiveExpired { current_block: u64, max_block: u64 },
     /// UniswapX 意图单已被其他 Filler 抢先成交或已过期（不拉黑池子）
     CompetitiveIntentAlreadyFilled(&'static str),
+    /// 块内状态漂移（例如前序 tx 抢跑导致块中 Revert、但块末 `eth_call` 恢复盈利；证明合约与池子本身健康，绝不拉黑池子）
+    CompetitiveStateDrifted(&'static str),
     /// 异常合约/池子错误（如毒池、数学偏差、权限或转账失败；计入单池隔离与全局熔断）
     Abnormal(String),
     /// 无法从 RPC 错误中还原（按保守策略计入异常）
@@ -55,6 +57,7 @@ impl RevertReason {
             Self::CompetitiveInsufficientProfit { .. }
                 | Self::CompetitiveExpired { .. }
                 | Self::CompetitiveIntentAlreadyFilled(_)
+                | Self::CompetitiveStateDrifted(_)
         )
     }
 
@@ -73,6 +76,9 @@ impl RevertReason {
             ),
             Self::CompetitiveIntentAlreadyFilled(tag) => {
                 format!("competitive:Intent({})", tag)
+            }
+            Self::CompetitiveStateDrifted(tag) => {
+                format!("competitive:StateDrifted({})", tag)
             }
             Self::Abnormal(msg) => format!("abnormal:{}", msg),
             Self::Unknown(msg) => format!("unknown:{}", msg),
@@ -178,12 +184,64 @@ pub fn classify_revert_error(err_msg: &str) -> RevertReason {
     RevertReason::Unknown(snippet)
 }
 
-/// 对已 Revert 的交易在原打包区块执行一次轻量 `eth_call` 回放（3s 超时），还原真实 Revert 原因
+/// 递归从 `debug_traceTransaction(..., callTracer)` 帧中提取最精确的 Revert 数据/错误描述
+pub fn extract_trace_revert_info(frame: &serde_json::Value) -> Option<String> {
+    // 优先向下深入有错误信息的子调用，拿到最底层具体的自定义错误选择器
+    if let Some(calls) = frame.get("calls").and_then(|v| v.as_array()) {
+        for sub in calls.iter().rev() {
+            if sub.get("error").is_some() || sub.get("revertReason").is_some() {
+                if let Some(deep) = extract_trace_revert_info(sub) {
+                    return Some(deep);
+                }
+            }
+        }
+    }
+
+    if let Some(out) = frame.get("output").and_then(|v| v.as_str()) {
+        let stripped = out.strip_prefix("0x").or_else(|| out.strip_prefix("0X")).unwrap_or("");
+        if stripped.len() >= 8 {
+            return Some(out.to_string());
+        }
+    }
+    if let Some(reason) = frame.get("revertReason").and_then(|v| v.as_str()) {
+        if !reason.is_empty() {
+            return Some(reason.to_string());
+        }
+    }
+    if let Some(err) = frame.get("error").and_then(|v| v.as_str()) {
+        if !err.is_empty() {
+            return Some(err.to_string());
+        }
+    }
+    None
+}
+
+/// 对已 Revert 的交易精确还原失败原因：
+/// 1. 优先尝试 `debug_traceTransaction(callTracer)` 获取交易执行瞬间精确的 Revert Selector；
+/// 2. 节点不支持 trace 时自动降级至原打包区块 `eth_call` 回放；若块末 `eth_call` 恢复成功，
+///    则归类为 `CompetitiveStateDrifted`（说明合约与池子本身健康，只是块内前序抢跑导致失败，绝不误拉黑主池）。
 async fn diagnose_revert_reason(
     provider: &RootProvider,
     tx_hash: B256,
     block_number: Option<u64>,
 ) -> RevertReason {
+    // 1. 优先尝试精确 tx 级 callTracer（1.5s 超时；不支持 debug_* 的公共节点会毫秒级返回错误并降级）
+    let trace_cfg = serde_json::json!({ "tracer": "callTracer" });
+    if let Ok(Ok(trace_val)) = tokio::time::timeout(
+        Duration::from_millis(1_500),
+        provider.raw_request::<_, serde_json::Value>(
+            "debug_traceTransaction".into(),
+            (tx_hash, trace_cfg),
+        ),
+    )
+    .await
+    {
+        if let Some(info_str) = extract_trace_revert_info(&trace_val) {
+            return classify_revert_error(&info_str);
+        }
+    }
+
+    // 2. 降级：原打包区块块末 eth_call 回放
     let Some(bn) = block_number else {
         return RevertReason::Unknown("missing_block_number".to_string());
     };
@@ -222,7 +280,9 @@ async fn diagnose_revert_reason(
             .raw_request::<_, serde_json::Value>("eth_call".into(), (call_obj, block_tag))
             .await
         {
-            Ok(_) => Ok(RevertReason::Unknown("eth_call_succeeded_at_block_end".to_string())),
+            Ok(_) => Ok(RevertReason::CompetitiveStateDrifted(
+                "eth_call_succeeded_at_block_end",
+            )),
             Err(e) => Ok(classify_revert_error(&e.to_string())),
         }
     };
@@ -240,6 +300,8 @@ pub struct TrackedTx {
     pub kind: &'static str,
     pub tx_hash: B256,
     pub nonce: u64,
+    /// 签发该笔交易的 EOA 槽位下标（用于多热钱包并发池精确释放负载与定向 Cancel）
+    pub signer_idx: usize,
     pub max_block_number: u64,
     pub priority_fee_wei: u128,
     pub max_fee_per_gas: u128,
@@ -248,6 +310,18 @@ pub struct TrackedTx {
     /// 是否由 TxTracker 在链上终态（确认/Revert/Cancel）后负责归还主循环的 `in_flight_pools` 锁
     pub release_pools_on_settle: bool,
     pub broadcast_at: Instant,
+}
+
+/// RAII 热钱包槽位负载归还守卫：确保单笔交易无论以何种终态退出，均会递减对应 EOA 槽位在途计数
+struct SignerSettleGuard {
+    executor: Arc<ArbExecutorClient>,
+    signer_idx: usize,
+}
+
+impl Drop for SignerSettleGuard {
+    fn drop(&mut self) {
+        self.executor.mark_signer_tx_settled(self.signer_idx);
+    }
 }
 
 /// RAII 池子在途锁归还守卫：确保单笔交易无论以何种终态退出追踪，均会归还池子在途锁
@@ -474,11 +548,16 @@ async fn track_single_tx(
         tx: pool_release_tx,
         pools: Some(item.pools.clone()),
     });
+    let _signer_settle_guard = SignerSettleGuard {
+        executor: Arc::clone(&executor),
+        signer_idx: item.signer_idx,
+    };
+    let is_dex_arb = item.kind == "DEX_ARB" || item.kind == "DEX_BATCH_ARB";
     let provider = executor.provider();
-    let deadline = Duration::from_secs(16);
+    let deadline = Duration::from_secs(12);
 
     loop {
-        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
 
         match provider.get_transaction_receipt(item.tx_hash).await {
             Ok(Some(receipt)) => {
@@ -511,6 +590,9 @@ async fn track_single_tx(
                         rg.record_pools_success(&item.pools);
                         rg.record_daily_pnl(realized_profit_wei, total_gas_cost_wei)
                     };
+                    if is_dex_arb {
+                        executor.record_bid_win(&item.pools);
+                    }
                     metrics.tx_confirmed.fetch_add(1, Ordering::Relaxed);
                     SolverMetrics::add_u256_saturating(
                         &metrics.realized_profit_wei,
@@ -588,6 +670,9 @@ async fn track_single_tx(
                         metrics
                             .tx_reverted_competitive
                             .fetch_add(1, Ordering::Relaxed);
+                        if is_dex_arb {
+                            executor.record_bid_outbid(&item.pools);
+                        }
                     }
                     if !newly_blacklisted.is_empty() {
                         metrics
@@ -679,7 +764,7 @@ async fn track_single_tx(
             Ok(None) => {
                 let cur_block = latest_block_number.load(Ordering::Relaxed);
                 let expired_by_block = item.max_block_number > 0
-                    && cur_block > item.max_block_number.saturating_add(1);
+                    && cur_block > item.max_block_number.saturating_add(2);
                 let expired_by_time = item.broadcast_at.elapsed() >= deadline;
 
                 if expired_by_block || expired_by_time {
@@ -699,6 +784,7 @@ async fn track_single_tx(
 
                     match executor
                         .cancel_stuck_nonce(
+                            item.signer_idx,
                             item.nonce,
                             item.priority_fee_wei,
                             item.max_fee_per_gas,
@@ -707,10 +793,10 @@ async fn track_single_tx(
                         .await
                     {
                         Ok((cancel_hash, cancel_pf, _cancel_max_fee)) => {
-                            // 轮询 Cancel 交易回执（最长 8s），精算真实消耗的 L2+L1 Gas；若超时则按 21k gas 保守估算
+                            // 轮询 Cancel 交易回执（最长 6s，适配 200ms 出块每 300ms 查一次），精算真实消耗的 L2+L1 Gas；若超时则按 21k gas 保守估算
                             let mut settled_cancel = false;
-                            for _ in 0..8 {
-                                tokio::time::sleep(Duration::from_millis(1_000)).await;
+                            for _ in 0..20 {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
                                 if let Ok(Some(c_receipt)) =
                                     provider.get_transaction_receipt(cancel_hash).await
                                 {
@@ -773,11 +859,12 @@ async fn track_single_tx(
                         }
                         Err(e) => {
                             error!(
+                                signer_idx = item.signer_idx,
                                 nonce = item.nonce,
                                 error = %e,
                                 "Failed to cancel stuck nonce; resetting cached nonce for resync"
                             );
-                            executor.reset_nonce().await;
+                            executor.reset_nonce(item.signer_idx).await;
                         }
                     }
 
@@ -819,7 +906,7 @@ async fn track_single_tx(
                     "Failed to fetch tx receipt (will retry)"
                 );
                 if item.broadcast_at.elapsed() >= deadline {
-                    executor.reset_nonce().await;
+                    executor.reset_nonce(item.signer_idx).await;
                     return;
                 }
             }
@@ -1004,5 +1091,50 @@ mod tests {
         // 5. 未知错误 -> 默认非竞争性（保守触发风控）
         let r5 = classify_revert_error("execution reverted: V2: K");
         assert!(!r5.is_competitive());
+
+        // 6. 块内状态漂移（块末 eth_call 恢复成功）-> 竞争性，绝不拉黑健康池
+        let r6 = RevertReason::CompetitiveStateDrifted("eth_call_succeeded_at_block_end");
+        assert!(r6.is_competitive());
+        assert!(r6.label().starts_with("competitive:StateDrifted("));
+    }
+
+    #[test]
+    fn test_extract_trace_revert_info_decodes_deepest_call_frame() {
+        let insuff_hex = format!(
+            "0x{}",
+            hex::encode(
+                InsufficientProfit {
+                    actualProfit: U256::from(10u64),
+                    minProfit: U256::from(50u64),
+                }
+                .abi_encode()
+            )
+        );
+        let trace_json = serde_json::json!({
+            "type": "CALL",
+            "error": "execution reverted",
+            "calls": [
+                {
+                    "type": "CALL",
+                    "output": "0x"
+                },
+                {
+                    "type": "CALL",
+                    "error": "execution reverted",
+                    "output": insuff_hex
+                }
+            ]
+        });
+
+        let extracted = extract_trace_revert_info(&trace_json).expect("should extract nested output");
+        let reason = classify_revert_error(&extracted);
+        assert!(reason.is_competitive());
+        assert_eq!(
+            reason,
+            RevertReason::CompetitiveInsufficientProfit {
+                actual: U256::from(10u64),
+                min: U256::from(50u64),
+            }
+        );
     }
 }

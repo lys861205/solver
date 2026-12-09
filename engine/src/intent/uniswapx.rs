@@ -153,7 +153,7 @@ pub async fn run_intent_poll_loop(
         "Starting UniswapX PriorityOrder intent polling loop on Base..."
     );
 
-    let mut ticker = tokio::time::interval(Duration::from_millis(poll_interval_ms.max(500)));
+    let mut ticker = tokio::time::interval(Duration::from_millis(poll_interval_ms.max(200)));
     let mut connected_logged = false;
     loop {
         ticker.tick().await;
@@ -188,13 +188,19 @@ pub fn current_unix_secs() -> u64 {
 
 #[derive(Debug, Clone)]
 enum IntentOrderState {
-    Evaluated { last_checked: Instant, deadline: u64 },
-    Submitted { deadline: u64 },
+    Evaluated {
+        last_checked: Instant,
+        evaluated_at_block: u64,
+        deadline: u64,
+    },
+    Submitted {
+        deadline: u64,
+    },
 }
 
 /// UniswapX 意图单生命周期调度缓存：
-/// - 未到达 `auction_start_block` 的订单不会被永久标记，等块高到达后自动参与竞拍；
-/// - 已评估但暂未盈利的订单支持冷却后随池子价格波动重评，直到 `deadline` 过期；
+/// - 提前 1 个区块（`current_block + 1 >= auction_start_block`）即触发评估与抢单，确保直接打入 `auction_start_block` 当块而非晚一拍；
+/// - 若在起拍前一块预评未成交，一旦真实跨入 `auction_start_block` 立即绕过冷却时间重评；
 /// - 已提交链上的订单锁定防重复吃单；定期按 `deadline` 精准清理过期条目。
 #[derive(Debug)]
 pub struct IntentOrderCache {
@@ -223,21 +229,39 @@ impl IntentOrderCache {
         if deadline <= now_secs {
             return (false, false);
         }
-        // 尚未到起拍块高：暂不评估，且不写入缓存，待区块到达后再评估
-        if current_block > 0 && auction_start_block > current_block {
+        // current_block 为已出块的最新块高，Sequencer 正在打包的是 current_block + 1；
+        // 仅当起拍块还差 >= 2 个块时才等待，差 1 个块时立即提前评估以抢占 auction_start_block 当块打包
+        if current_block > 0 && auction_start_block > current_block.saturating_add(1) {
             return (false, false);
         }
 
         match self.entries.get(order_hash) {
             None => (true, true),
             Some(IntentOrderState::Submitted { .. }) => (false, false),
-            Some(IntentOrderState::Evaluated { last_checked, .. }) => {
-                (now.duration_since(*last_checked) >= self.reeval_cooldown, false)
+            Some(IntentOrderState::Evaluated {
+                last_checked,
+                evaluated_at_block,
+                ..
+            }) => {
+                // 若此前在 startBlock-1 提前预评未成交，跨入 startBlock 当块时立即重评（不受 reeval_cooldown 阻塞）
+                let crossed_into_start_block = current_block > 0
+                    && *evaluated_at_block < auction_start_block
+                    && current_block >= auction_start_block;
+                (
+                    crossed_into_start_block || now.duration_since(*last_checked) >= self.reeval_cooldown,
+                    false,
+                )
             }
         }
     }
 
-    pub fn mark_evaluated(&mut self, order_hash: String, deadline: u64, now: Instant) {
+    pub fn mark_evaluated(
+        &mut self,
+        order_hash: String,
+        deadline: u64,
+        current_block: u64,
+        now: Instant,
+    ) {
         if matches!(
             self.entries.get(&order_hash),
             Some(IntentOrderState::Submitted { .. })
@@ -248,6 +272,7 @@ impl IntentOrderCache {
             order_hash,
             IntentOrderState::Evaluated {
                 last_checked: now,
+                evaluated_at_block: current_block,
                 deadline,
             },
         );
@@ -368,21 +393,53 @@ mod tests {
         let now_secs = 1_800_000_000u64;
         let deadline = now_secs + 60;
 
-        // 1. 未到起拍块高（current=99 < start=100）：暂不评估且不污染缓存
+        // 1. 距离起拍块高还有 >= 2 个块（current=98 < start-1=99）：暂不评估且不污染缓存
         assert_eq!(
-            cache.should_evaluate("0xord1", 100, 99, deadline, now_secs, t0),
+            cache.should_evaluate("0xord1", 100, 98, deadline, now_secs, t0),
             (false, false)
         );
         assert!(cache.is_empty());
 
-        // 2. 到达起拍块高（current=100）：首次允许评估
+        // 2. 起拍前一块（current=99, Sequencer 正在打包 block 100）：提前允许首次评估抢占起拍块
         assert_eq!(
-            cache.should_evaluate("0xord1", 100, 100, deadline, now_secs, t0),
+            cache.should_evaluate("0xord1", 100, 99, deadline, now_secs, t0),
             (true, true)
         );
-        cache.mark_evaluated("0xord1".to_string(), deadline, t0);
+        cache.mark_evaluated("0xord1".to_string(), deadline, 99, t0);
 
-        // 3. 冷却期内不重复评估
+        // 3. 同一块 99 冷却期内不重复评估
+        assert_eq!(
+            cache.should_evaluate(
+                "0xord1",
+                100,
+                99,
+                deadline,
+                now_secs,
+                t0 + Duration::from_millis(500)
+            ),
+            (false, false)
+        );
+
+        // 4. 跨入起拍块 100：即使仍在 2s 冷却期内，也立即允许重评（防止预评受限后被冷却卡死）
+        assert_eq!(
+            cache.should_evaluate(
+                "0xord1",
+                100,
+                100,
+                deadline,
+                now_secs + 1,
+                t0 + Duration::from_millis(600)
+            ),
+            (true, false)
+        );
+        cache.mark_evaluated(
+            "0xord1".to_string(),
+            deadline,
+            100,
+            t0 + Duration::from_millis(600),
+        );
+
+        // 5. 起拍后正常冷却期内不重复评估
         assert_eq!(
             cache.should_evaluate(
                 "0xord1",
@@ -395,7 +452,7 @@ mod tests {
             (false, false)
         );
 
-        // 4. 超过冷却期（2s）：允许随新池价重评（is_first_time = false）
+        // 6. 超过冷却期（2s）：允许随新池价重评（is_first_time = false）
         assert_eq!(
             cache.should_evaluate(
                 "0xord1",
@@ -408,7 +465,7 @@ mod tests {
             (true, false)
         );
 
-        // 5. 提交后锁定防重复吃单
+        // 7. 提交后锁定防重复吃单
         cache.mark_submitted("0xord1".to_string(), deadline);
         assert_eq!(
             cache.should_evaluate(
@@ -422,7 +479,7 @@ mod tests {
             (false, false)
         );
 
-        // 6. 过期后自动清理
+        // 8. 过期后自动清理
         cache.prune_expired(deadline + 1);
         assert!(cache.is_empty());
     }

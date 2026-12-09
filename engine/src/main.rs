@@ -5,6 +5,7 @@ pub mod intent;
 pub mod math;
 pub mod ops;
 pub mod rpc;
+pub mod sim;
 pub mod strategy;
 
 use std::collections::{HashMap, HashSet};
@@ -26,29 +27,36 @@ use crate::exec::executor::{
 };
 use crate::exec::risk::{current_utc_day, RiskConfig, RiskGuard, RiskRejection};
 use crate::exec::tracker::{spawn_tx_tracker, TrackedTx};
-use crate::intent::solver::{estimate_value_in_weth, solve_intent, IntentFillPlan};
+use crate::intent::solver::{
+    estimate_value_in_weth, solve_intent_with_min_profit, IntentFillPlan,
+};
 use crate::intent::uniswapx::{
     current_unix_secs, run_intent_poll_loop, IntentOrderCache, IntentPollBatch, UniswapXClient,
 };
 use crate::ops::alert::{AlertClient, AlertLevel};
 use crate::ops::journal::{load_today_daily_pnl, TradeJournal};
 use crate::ops::metrics::{spawn_metrics_server, SolverMetrics};
-use crate::rpc::build_http_rpc_client;
+use crate::rpc::{build_http_rpc_client, redact_rpc_url};
 use crate::rpc::loader::{
     default_base_token_pairs, fetch_base_l1_data_fee_wei, load_initial_pools,
     refresh_aerodrome_cl_fees, refresh_v3_pool_ticks,
 };
-use crate::rpc::store::PoolStore;
-use crate::rpc::subscriber::run_ws_sync_loop;
-use crate::rpc::verifier::{verify_hops_onchain, verify_opportunity_onchain_at_block};
+use crate::rpc::store::{PoolStore, PoolUpdateEvent};
+use crate::rpc::subscriber::{bootstrap_ws_and_snapshot, run_ws_sync_loop};
+use crate::rpc::verifier::{
+    format_hop_diffs, verify_hops_onchain, verify_opportunity_onchain_at_block,
+};
+use crate::sim::{fetch_accounts_from_rpc, fetch_block_prestate_diff, HotMemDb};
 use crate::strategy::graph::ArbGraph;
 use crate::strategy::optimizer::{
-    format_eth, optimize_cycle, select_non_overlapping_top_k, ArbOpportunity,
+    format_eth, optimize_cycle, select_non_overlapping_top_k, ArbOpportunity, SpotRateTable,
 };
 use crate::strategy::shadow::{IntentShadowTracker, ShadowTracker};
 
 /// V3 池子后台热补拉 Tick 最小冷却间隔（秒）
 const V3_TICK_REFRESH_COOLDOWN_SECS: u64 = 30;
+/// Aerodrome Slipstream 动态费率事件驱动即时刷新冷却间隔（秒，约 1 个 Base 区块）
+const AERO_FEE_EVENT_COOLDOWN_SECS: u64 = 2;
 
 /// 后台异步套利核验结果
 enum ArbVerifyOutcome {
@@ -58,6 +66,7 @@ enum ArbVerifyOutcome {
         onchain_gross: U256,
         onchain_net: U256,
         ticks_crossed: u32,
+        hop_diffs: String,
     },
     Rejected {
         verified_block: u64,
@@ -65,6 +74,7 @@ enum ArbVerifyOutcome {
         onchain_gross: U256,
         onchain_net: U256,
         ticks_crossed: u32,
+        hop_diffs: String,
     },
     Error(String),
 }
@@ -76,6 +86,7 @@ struct ArbWorkerMessage {
     release_pools_now: bool,
     route_desc: String,
     event_block: Option<u64>,
+    events_merged: u64,
     amount_in: U256,
     offline_out: U256,
     offline_net: U256,
@@ -111,7 +122,7 @@ fn spawn_v3_tick_refresh<P>(
                 let tick_count = fresh_ticks.len();
                 let mut guard = store.write().await;
                 if let Some(DexPool::UniswapV3(v3)) = guard.get_mut(&pool_address) {
-                    v3.apply_refreshed_ticks(fresh_ticks, bounds);
+                    v3.apply_refreshed_ticks_at(fresh_ticks, bounds, current_tick);
                     info!(
                         ?protocol,
                         pool = %pool_address,
@@ -135,6 +146,50 @@ fn spawn_v3_tick_refresh<P>(
     });
 }
 
+/// 后台事件驱动即时刷新活跃 Aerodrome Slipstream 池动态费率（仅就地更新 `PoolStore`，零整图深拷贝、零阻塞主循环）
+fn spawn_aero_fee_refresh<P>(
+    provider: P,
+    semaphore: Arc<Semaphore>,
+    store: Arc<RwLock<PoolStore>>,
+    pools: Vec<Address>,
+) where
+    P: Provider + Clone + Send + Sync + 'static,
+{
+    if pools.is_empty() {
+        return;
+    }
+    let Ok(permit) = semaphore.try_acquire_owned() else {
+        return;
+    };
+
+    tokio::spawn(async move {
+        let _permit = permit;
+        let updates = refresh_aerodrome_cl_fees(&provider, &pools).await;
+        if updates.is_empty() {
+            return;
+        }
+        let mut changed_count = 0usize;
+        {
+            let mut guard = store.write().await;
+            for (addr, new_fee) in updates {
+                if let Some(DexPool::UniswapV3(v3)) = guard.get_mut(&addr) {
+                    if v3.fee_pips != new_fee {
+                        v3.fee_pips = new_fee;
+                        changed_count += 1;
+                    }
+                }
+            }
+        }
+        if changed_count > 0 {
+            info!(
+                changed = changed_count,
+                queried = pools.len(),
+                "[AERO FEE FAST-REFRESH] Updated Slipstream dynamic fees on swap activity"
+            );
+        }
+    });
+}
+
 /// 后台异步执行链上 QuoterV2 复核 + 可选合约模拟/发单（主循环零网络 I/O 阻塞）
 #[allow(clippy::too_many_arguments)]
 fn spawn_arb_verify_and_exec<P>(
@@ -145,12 +200,14 @@ fn spawn_arb_verify_and_exec<P>(
     worker_tx: mpsc::Sender<ArbWorkerMessage>,
     tx_tracker_tx: Option<mpsc::Sender<TrackedTx>>,
     store: Arc<RwLock<PoolStore>>,
+    eval_snapshot: Arc<PoolStore>,
     executor_client: Option<Arc<ArbExecutorClient>>,
     risk_guard: Arc<Mutex<RiskGuard>>,
     wallet_balance_wei: Arc<RwLock<Option<U256>>>,
     route_key: Vec<Address>,
     _trigger_pool: Address,
     event_block: Option<u64>,
+    events_merged: u64,
     received_at: Instant,
     after_opt: Instant,
     queue_ms: u64,
@@ -202,10 +259,10 @@ where
 
                 let current_base_fee = u128::try_from(current_gas_price).unwrap_or(10_000_000);
                 let exec_outcome = if risk_ok {
-                    let guard = store.read().await;
+                    // 使用寻优同批次只读快照（绝不跨网络 .await 持有 store.read() 读锁阻塞 WS 写入）
                     client
                         .simulate_and_execute(
-                            &guard,
+                            &eval_snapshot,
                             &opp,
                             min_profit_wei,
                             false,
@@ -230,6 +287,7 @@ where
                     Ok(ExecutionOutcome::Executed {
                         tx_hash,
                         nonce,
+                        signer_idx,
                         max_block_number,
                         priority_fee_wei,
                         max_fee_per_gas,
@@ -241,6 +299,7 @@ where
                                     kind: "DEX_ARB",
                                     tx_hash,
                                     nonce,
+                                    signer_idx,
                                     max_block_number,
                                     priority_fee_wei,
                                     max_fee_per_gas,
@@ -252,10 +311,15 @@ where
                                 .is_ok()
                             {
                                 release_pools_now = false;
+                            } else {
+                                client.mark_signer_tx_settled(signer_idx);
                             }
+                        } else {
+                            client.mark_signer_tx_settled(signer_idx);
                         }
                         info!(
                             tx = %tx_hash,
+                            signer_idx,
                             nonce,
                             sim_profit = %format_eth(simulated_profit_wei),
                             total_ms,
@@ -267,6 +331,7 @@ where
                             onchain_gross: simulated_profit_wei,
                             onchain_net: simulated_profit_wei,
                             ticks_crossed: 0,
+                            hop_diffs: "fast-path".to_string(),
                         }
                     }
                     Ok(ExecutionOutcome::ShadowSimulated { simulated_profit_wei }) => {
@@ -277,6 +342,7 @@ where
                             onchain_gross: simulated_profit_wei,
                             onchain_net: simulated_profit_wei,
                             ticks_crossed: 0,
+                            hop_diffs: "fast-path".to_string(),
                         }
                     }
                     Ok(ExecutionOutcome::SimulationReverted(_)) => ArbVerifyOutcome::Rejected {
@@ -285,6 +351,7 @@ where
                         onchain_gross: U256::ZERO,
                         onchain_net: U256::ZERO,
                         ticks_crossed: 0,
+                        hop_diffs: "fast-path".to_string(),
                     },
                     Err(e) => {
                         error!(error = %e, "Arbitrage execution error");
@@ -301,6 +368,7 @@ where
                         release_pools_now,
                         route_desc,
                         event_block,
+                        events_merged,
                         amount_in: opp.amount_in,
                         offline_out: opp.expected_out,
                         offline_net: opp.net_profit_wei,
@@ -315,11 +383,14 @@ where
             }
         }
 
-        // Shadow 观测通道：直接复用事件块号 B 锁定 QuoterV2 复核（省掉 1 次 get_block_number RTT）+ B+1 存活率检测
-        let quoter_res = {
-            let guard = store.read().await;
-            verify_opportunity_onchain_at_block(&provider, Some(&guard), &opp, event_block).await
-        };
+        // Shadow 观测通道：复用寻优同批次只读快照做逐跳偏差比对（零持锁跨网络 .await，且保证 hop_diffs 与 opp 完全同源）
+        let quoter_res = verify_opportunity_onchain_at_block(
+            &provider,
+            Some(eval_snapshot.as_ref()),
+            &opp,
+            event_block,
+        )
+        .await;
         let after_quoter = Instant::now();
         let quoter_ms = after_quoter.saturating_duration_since(after_opt).as_millis() as u64;
         let total_ms = after_quoter.saturating_duration_since(received_at).as_millis() as u64;
@@ -357,10 +428,11 @@ where
                     if risk_ok {
                         let current_base_fee =
                             u128::try_from(current_gas_price).unwrap_or(10_000_000);
-                        let guard = store.read().await;
+                        // 克隆只读快照后立即释放 RwLock，避免远程 eth_call 期间阻塞 WS 写锁
+                        let sim_snapshot = store.read().await.clone();
                         match client
                             .simulate_and_execute(
-                                &guard,
+                                &sim_snapshot,
                                 &opp,
                                 min_profit_wei,
                                 shadow_mode,
@@ -373,6 +445,7 @@ where
                             Ok(ExecutionOutcome::Executed {
                                 tx_hash,
                                 nonce,
+                                signer_idx,
                                 max_block_number,
                                 priority_fee_wei,
                                 max_fee_per_gas,
@@ -384,6 +457,7 @@ where
                                             kind: "DEX_ARB",
                                             tx_hash,
                                             nonce,
+                                            signer_idx,
                                             max_block_number,
                                             priority_fee_wei,
                                             max_fee_per_gas,
@@ -395,10 +469,15 @@ where
                                         .is_ok()
                                     {
                                         release_pools_now = false;
+                                    } else {
+                                        client.mark_signer_tx_settled(signer_idx);
                                     }
+                                } else {
+                                    client.mark_signer_tx_settled(signer_idx);
                                 }
                                 info!(
                                     tx = %tx_hash,
+                                    signer_idx,
                                     nonce,
                                     sim_profit = %format_eth(simulated_profit_wei),
                                     "Live arbitrage tx submitted"
@@ -424,6 +503,7 @@ where
                     onchain_gross: v.gross_profit_wei,
                     onchain_net: v.net_profit_wei,
                     ticks_crossed: v.total_ticks_crossed,
+                    hop_diffs: format_hop_diffs(&v.hop_diffs),
                 }
             }
             Ok(v) => ArbVerifyOutcome::Rejected {
@@ -432,6 +512,7 @@ where
                 onchain_gross: v.gross_profit_wei,
                 onchain_net: v.net_profit_wei,
                 ticks_crossed: v.total_ticks_crossed,
+                hop_diffs: format_hop_diffs(&v.hop_diffs),
             },
             Err(e) => ArbVerifyOutcome::Error(e.to_string()),
         };
@@ -442,6 +523,7 @@ where
                 release_pools_now,
                 route_desc,
                 event_block,
+                events_merged,
                 amount_in: opp.amount_in,
                 offline_out: opp.expected_out,
                 offline_net: opp.net_profit_wei,
@@ -463,13 +545,14 @@ fn spawn_batch_arb_exec(
     verify_sem: Arc<Semaphore>,
     worker_tx: mpsc::Sender<ArbWorkerMessage>,
     tx_tracker_tx: Option<mpsc::Sender<TrackedTx>>,
-    store: Arc<RwLock<PoolStore>>,
+    eval_snapshot: Arc<PoolStore>,
     executor_client: Arc<ArbExecutorClient>,
     risk_guard: Arc<Mutex<RiskGuard>>,
     wallet_balance_wei: Arc<RwLock<Option<U256>>>,
     route_key: Vec<Address>,
     _trigger_pool: Address,
     event_block: Option<u64>,
+    events_merged: u64,
     received_at: Instant,
     after_opt: Instant,
     queue_ms: u64,
@@ -510,10 +593,10 @@ fn spawn_batch_arb_exec(
 
         let current_base_fee = u128::try_from(current_gas_price).unwrap_or(10_000_000);
         let exec_outcome = if risk_ok {
-            let guard = store.read().await;
+            // 使用寻优同批次只读快照（绝不跨网络 .await 持有 store.read() 读锁阻塞 WS 写入）
             executor_client
                 .simulate_and_execute_batch(
-                    &guard,
+                    &eval_snapshot,
                     &opps,
                     min_profit_wei,
                     false,
@@ -538,6 +621,7 @@ fn spawn_batch_arb_exec(
             Ok(ExecutionOutcome::Executed {
                 tx_hash,
                 nonce,
+                signer_idx,
                 max_block_number,
                 priority_fee_wei,
                 max_fee_per_gas,
@@ -549,6 +633,7 @@ fn spawn_batch_arb_exec(
                             kind: "DEX_BATCH_ARB",
                             tx_hash,
                             nonce,
+                            signer_idx,
                             max_block_number,
                             priority_fee_wei,
                             max_fee_per_gas,
@@ -560,10 +645,15 @@ fn spawn_batch_arb_exec(
                         .is_ok()
                     {
                         release_pools_now = false;
+                    } else {
+                        executor_client.mark_signer_tx_settled(signer_idx);
                     }
+                } else {
+                    executor_client.mark_signer_tx_settled(signer_idx);
                 }
                 info!(
                     tx = %tx_hash,
+                    signer_idx,
                     nonce,
                     batch_len = opps.len(),
                     sim_profit = %format_eth(simulated_profit_wei),
@@ -576,6 +666,7 @@ fn spawn_batch_arb_exec(
                     onchain_gross: simulated_profit_wei,
                     onchain_net: simulated_profit_wei,
                     ticks_crossed: 0,
+                    hop_diffs: "batch-fast-path".to_string(),
                 }
             }
             Ok(ExecutionOutcome::ShadowSimulated { simulated_profit_wei }) => {
@@ -586,6 +677,7 @@ fn spawn_batch_arb_exec(
                     onchain_gross: simulated_profit_wei,
                     onchain_net: simulated_profit_wei,
                     ticks_crossed: 0,
+                    hop_diffs: "batch-fast-path".to_string(),
                 }
             }
             Ok(ExecutionOutcome::SimulationReverted(_)) => ArbVerifyOutcome::Rejected {
@@ -594,6 +686,7 @@ fn spawn_batch_arb_exec(
                 onchain_gross: U256::ZERO,
                 onchain_net: U256::ZERO,
                 ticks_crossed: 0,
+                hop_diffs: "batch-fast-path".to_string(),
             },
             Err(e) => {
                 error!(error = %e, "Batch arbitrage execution error");
@@ -610,6 +703,7 @@ fn spawn_batch_arb_exec(
                 release_pools_now,
                 route_desc,
                 event_block,
+                events_merged,
                 amount_in: total_amount_in,
                 offline_out: total_offline_out,
                 offline_net: total_offline_net,
@@ -638,6 +732,9 @@ enum IntentWorkerOutcome {
 struct IntentWorkerMessage {
     order_hash: String,
     deadline: u64,
+    pools: Vec<Address>,
+    /// 若实盘已发单并移交 `TxTracker` 等待链上终态，则为 `false`（由 Tracker 终态后再释放池子在途锁）
+    release_pools_now: bool,
     outcome: IntentWorkerOutcome,
 }
 
@@ -670,8 +767,134 @@ where
         let _permit = permit;
         let order_hash = plan.order.order_hash.clone();
         let deadline = plan.order.deadline;
+        let intent_pools: Vec<Address> = plan.hops.iter().map(|h| h.pool_address).collect();
 
-        // 1. QuoterV2 复核意图路由的链上真实输出（扣除含 priorityFee 的完整 Gas 成本）
+        // 实盘高速通道：跳过多余的逐跳 QuoterV2 HTTP 往返，直接调用 ArbExecutorClient（单次原子 eth_call）
+        if !shadow_mode {
+            if let Some(ref client) = executor_client {
+                let cur_bal = *wallet_balance_wei.read().await;
+                let risk_ok = {
+                    let mut rg = risk_guard.lock().await;
+                    match rg.check_and_mark_pools(&intent_pools, current_gas_price, cur_bal) {
+                        Ok(()) => true,
+                        Err(RiskRejection::PoolDebounced) => false,
+                        Err(reason) => {
+                            warn!(?reason, "Intent fill blocked by RiskGuard");
+                            false
+                        }
+                    }
+                };
+
+                if !risk_ok {
+                    let _ = worker_tx
+                        .send(IntentWorkerMessage {
+                            order_hash,
+                            deadline,
+                            pools: intent_pools,
+                            release_pools_now: true,
+                            outcome: IntentWorkerOutcome::Rejected,
+                        })
+                        .await;
+                    return;
+                }
+
+                let min_surplus = (plan.surplus_output_token / U256::from(2u64)).max(U256::from(1u64));
+                let current_base_fee = u128::try_from(current_gas_price).unwrap_or(10_000_000);
+                let cur_blk = latest_block_number.load(Ordering::Relaxed);
+                let blk_hint = if cur_blk > 0 { Some(cur_blk) } else { None };
+                // 克隆只读快照后立即释放 RwLock，避免远程 eth_call 期间阻塞 WS 写锁
+                let sim_snapshot = store.read().await.clone();
+                let mut release_pools_now = true;
+                let outcome = match client
+                    .simulate_and_fill_intent(
+                        &sim_snapshot,
+                        &plan,
+                        min_surplus,
+                        min_profit_wei,
+                        false,
+                        blk_hint,
+                        current_base_fee,
+                        cur_l1_fee_wei,
+                    )
+                    .await
+                {
+                    Ok(ExecutionOutcome::Executed {
+                        tx_hash,
+                        nonce,
+                        signer_idx,
+                        max_block_number,
+                        priority_fee_wei,
+                        max_fee_per_gas,
+                        simulated_profit_wei,
+                    }) => {
+                        if let Some(ref tracker) = tx_tracker_tx {
+                            if tracker
+                                .try_send(TrackedTx {
+                                    kind: "UNISWAPX_INTENT",
+                                    tx_hash,
+                                    nonce,
+                                    signer_idx,
+                                    max_block_number,
+                                    priority_fee_wei,
+                                    max_fee_per_gas,
+                                    expected_profit_wei: simulated_profit_wei,
+                                    pools: intent_pools.clone(),
+                                    release_pools_on_settle: true,
+                                    broadcast_at: Instant::now(),
+                                })
+                                .is_ok()
+                            {
+                                release_pools_now = false;
+                            } else {
+                                client.mark_signer_tx_settled(signer_idx);
+                            }
+                        } else {
+                            client.mark_signer_tx_settled(signer_idx);
+                        }
+                        info!(
+                            tx = %tx_hash,
+                            signer_idx,
+                            nonce,
+                            order_hash = %order_hash,
+                            sim_net = %format_eth(simulated_profit_wei),
+                            "[LIVE INTENT FAST-PATH] UniswapX fill raw tx submitted (skipped redundant QuoterV2)"
+                        );
+                        IntentWorkerOutcome::Verified {
+                            real_net_eth: simulated_profit_wei,
+                            submitted: true,
+                        }
+                    }
+                    Ok(ExecutionOutcome::ShadowSimulated { simulated_profit_wei }) => {
+                        risk_guard.lock().await.record_success();
+                        IntentWorkerOutcome::Verified {
+                            real_net_eth: simulated_profit_wei,
+                            submitted: false,
+                        }
+                    }
+                    Ok(ExecutionOutcome::SimulationReverted(_)) => IntentWorkerOutcome::Rejected,
+                    Err(e) => {
+                        error!(error = %e, "UniswapX intent fill error");
+                        if risk_guard.lock().await.record_failure() {
+                            warn!("RiskGuard circuit breaker TRIPPED after consecutive failures!");
+                        }
+                        IntentWorkerOutcome::Error
+                    }
+                };
+
+                let _ = worker_tx
+                    .send(IntentWorkerMessage {
+                        order_hash,
+                        deadline,
+                        pools: intent_pools,
+                        release_pools_now,
+                        outcome,
+                    })
+                    .await;
+                return;
+            }
+        }
+
+        // 1. Shadow 观测模式：QuoterV2 复核意图路由的链上真实输出（扣除含 priorityFee 的完整 Gas 成本）
         let verified_out = match verify_hops_onchain(&provider, &plan.hops, plan.effective_input)
             .await
         {
@@ -695,6 +918,8 @@ where
                         .send(IntentWorkerMessage {
                             order_hash,
                             deadline,
+                            pools: intent_pools,
+                            release_pools_now: true,
                             outcome: IntentWorkerOutcome::Rejected,
                         })
                         .await;
@@ -721,6 +946,8 @@ where
                     .send(IntentWorkerMessage {
                         order_hash,
                         deadline,
+                        pools: intent_pools,
+                        release_pools_now: true,
                         outcome: IntentWorkerOutcome::Rejected,
                     })
                     .await;
@@ -732,6 +959,8 @@ where
                     .send(IntentWorkerMessage {
                         order_hash,
                         deadline,
+                        pools: intent_pools,
+                        release_pools_now: true,
                         outcome: IntentWorkerOutcome::Error,
                     })
                     .await;
@@ -741,10 +970,10 @@ where
 
         let (real_surplus, real_net_eth) = verified_out;
         let mut submitted = false;
+        let mut release_pools_now = true;
 
         // 2. 可选执行合约模拟 / 实盘发单
         if let Some(ref client) = executor_client {
-            let intent_pools: Vec<Address> = plan.hops.iter().map(|h| h.pool_address).collect();
             let cur_bal = *wallet_balance_wei.read().await;
             let risk_ok = {
                 let mut rg = risk_guard.lock().await;
@@ -764,10 +993,11 @@ where
                 let current_base_fee = u128::try_from(current_gas_price).unwrap_or(10_000_000);
                 let cur_blk = latest_block_number.load(Ordering::Relaxed);
                 let blk_hint = if cur_blk > 0 { Some(cur_blk) } else { None };
-                let guard = store.read().await;
+                // 克隆只读快照后立即释放 RwLock，避免远程 eth_call 期间阻塞 WS 写锁
+                let sim_snapshot = store.read().await.clone();
                 match client
                     .simulate_and_fill_intent(
-                        &guard,
+                        &sim_snapshot,
                         &plan,
                         min_surplus,
                         min_profit_wei,
@@ -781,6 +1011,7 @@ where
                     Ok(ExecutionOutcome::Executed {
                         tx_hash,
                         nonce,
+                        signer_idx,
                         max_block_number,
                         priority_fee_wei,
                         max_fee_per_gas,
@@ -788,21 +1019,32 @@ where
                     }) => {
                         submitted = true;
                         if let Some(ref tracker) = tx_tracker_tx {
-                            let _ = tracker.try_send(TrackedTx {
-                                kind: "UNISWAPX_INTENT",
-                                tx_hash,
-                                nonce,
-                                max_block_number,
-                                priority_fee_wei,
-                                max_fee_per_gas,
-                                expected_profit_wei: simulated_profit_wei,
-                                pools: intent_pools,
-                                release_pools_on_settle: false,
-                                broadcast_at: Instant::now(),
-                            });
+                            if tracker
+                                .try_send(TrackedTx {
+                                    kind: "UNISWAPX_INTENT",
+                                    tx_hash,
+                                    nonce,
+                                    signer_idx,
+                                    max_block_number,
+                                    priority_fee_wei,
+                                    max_fee_per_gas,
+                                    expected_profit_wei: simulated_profit_wei,
+                                    pools: intent_pools.clone(),
+                                    release_pools_on_settle: true,
+                                    broadcast_at: Instant::now(),
+                                })
+                                .is_ok()
+                            {
+                                release_pools_now = false;
+                            } else {
+                                client.mark_signer_tx_settled(signer_idx);
+                            }
+                        } else {
+                            client.mark_signer_tx_settled(signer_idx);
                         }
                         info!(
                             tx = %tx_hash,
+                            signer_idx,
                             nonce,
                             order_hash = %order_hash,
                             "Live UniswapX intent fill raw tx submitted (tracking receipt)"
@@ -826,6 +1068,8 @@ where
             .send(IntentWorkerMessage {
                 order_hash,
                 deadline,
+                pools: intent_pools,
+                release_pools_now,
                 outcome: IntentWorkerOutcome::Verified {
                     real_net_eth,
                     submitted,
@@ -835,6 +1079,125 @@ where
     });
 
     true
+}
+
+/// 同块自适应静默排空合并后的事件批次
+struct DrainedEventBatch {
+    batch_pools: HashSet<Address>,
+    batch_block: Option<u64>,
+    latest_received_at: Instant,
+    stale_dropped: u64,
+    events_merged: u64,
+}
+
+/// 同块 WS 日志自适应静默排空：
+/// 收到首条事件后持续吸收同块突发日志——只要在 `quiet_window` 内有新日志到达就自动续期，
+/// 一旦连续 `quiet_window` 无新日志（说明该块 WS 帧已推送完毕）或达到 `max_wait` 上限即刻返回，
+/// 彻底避免固定 `2ms` 截断导致读到“巨鲸已砸盘、同块回跑尚未到达”的块内中间态幽灵套利。
+async fn drain_block_event_batch(
+    first_ev: PoolUpdateEvent,
+    event_rx: &mut mpsc::Receiver<PoolUpdateEvent>,
+    latest_seen_block: &mut u64,
+    quiet_window: Duration,
+    max_wait: Duration,
+) -> DrainedEventBatch {
+    let batch_start = Instant::now();
+    let hard_deadline = batch_start + max_wait.max(quiet_window);
+
+    let mut batch_pools: HashSet<Address> = HashSet::new();
+    let mut batch_block = first_ev.block_number;
+    let mut latest_received_at = first_ev.received_at;
+    let mut stale_dropped = 0u64;
+    let mut events_merged = 1u64;
+
+    let ingest = |ev: PoolUpdateEvent,
+                  latest_seen: &mut u64,
+                  pools: &mut HashSet<Address>,
+                  b_block: &mut Option<u64>,
+                  last_rx: &mut Instant,
+                  stale_cnt: &mut u64| {
+        if let Some(nb) = ev.block_number {
+            if nb < *latest_seen {
+                *stale_cnt += 1;
+                return;
+            }
+            if nb > *latest_seen {
+                *latest_seen = nb;
+            }
+            *b_block = Some(b_block.map_or(nb, |cur| cur.max(nb)));
+        }
+        if ev.received_at > *last_rx {
+            *last_rx = ev.received_at;
+        }
+        pools.insert(ev.pool_address);
+    };
+
+    ingest(
+        first_ev,
+        latest_seen_block,
+        &mut batch_pools,
+        &mut batch_block,
+        &mut latest_received_at,
+        &mut stale_dropped,
+    );
+
+    if !quiet_window.is_zero() {
+        loop {
+            while let Ok(next_ev) = event_rx.try_recv() {
+                events_merged += 1;
+                ingest(
+                    next_ev,
+                    latest_seen_block,
+                    &mut batch_pools,
+                    &mut batch_block,
+                    &mut latest_received_at,
+                    &mut stale_dropped,
+                );
+            }
+
+            let remaining_hard = hard_deadline.saturating_duration_since(Instant::now());
+            if remaining_hard.is_zero() {
+                break;
+            }
+            let wait_for = quiet_window.min(remaining_hard);
+            match tokio::time::timeout(wait_for, event_rx.recv()).await {
+                Ok(Some(next_ev)) => {
+                    events_merged += 1;
+                    ingest(
+                        next_ev,
+                        latest_seen_block,
+                        &mut batch_pools,
+                        &mut batch_block,
+                        &mut latest_received_at,
+                        &mut stale_dropped,
+                    );
+                }
+                // 连续 quiet_window 无新日志到达（本块日志推送完毕）或通道关闭
+                Err(_) | Ok(None) => break,
+            }
+        }
+    }
+
+    // 退出前再做一次零等待排空，顺手收掉最后时刻刚入队的事件
+    while let Ok(next_ev) = event_rx.try_recv() {
+        events_merged += 1;
+        ingest(
+            next_ev,
+            latest_seen_block,
+            &mut batch_pools,
+            &mut batch_block,
+            &mut latest_received_at,
+            &mut stale_dropped,
+        );
+    }
+
+    DrainedEventBatch {
+        batch_pools,
+        batch_block,
+        latest_received_at,
+        stale_dropped,
+        events_merged,
+    }
 }
 
 /// 池子粒度在途去重锁辅助函数（统一覆盖单路径与 Batch 路径，杜绝跨模式穿透）
@@ -899,17 +1262,17 @@ fn spawn_next_block_survival_check<P>(
         let _permit = permit;
         let target_block = verified_block.saturating_add(1);
 
-        // Base 出块约 2 秒：先等待 1.5s 再轮询，减少无效 get_block_number RPC
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // 适配 Base 200ms 出块节奏：先等待 250ms 再每 200ms 轮询（最多 6s，同样兼容 2s 区块）
+        tokio::time::sleep(Duration::from_millis(250)).await;
 
         let mut reached = false;
-        for _ in 0..16 {
+        for _ in 0..30 {
             match provider.get_block_number().await {
                 Ok(latest) if latest >= target_block => {
                     reached = true;
                     break;
                 }
-                Ok(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+                Ok(_) => tokio::time::sleep(Duration::from_millis(200)).await,
                 Err(e) => {
                     warn!(
                         verified_block,
@@ -931,11 +1294,15 @@ fn spawn_next_block_survival_check<P>(
             return;
         }
 
-        let next_res = {
-            let guard = store.read().await;
-            verify_opportunity_onchain_at_block(&provider, Some(&guard), &opp, Some(target_block))
-                .await
-        };
+        // 克隆只读快照后立即释放 RwLock，避免 B+1 QuoterV2 远程调用期间阻塞 WS 写锁
+        let next_snapshot = store.read().await.clone();
+        let next_res = verify_opportunity_onchain_at_block(
+            &provider,
+            Some(&next_snapshot),
+            &opp,
+            Some(target_block),
+        )
+        .await;
         match next_res {
             Ok(v) => {
                 let survived = v.net_profit_wei >= min_profit_wei;
@@ -988,17 +1355,25 @@ async fn main() -> Result<()> {
         chain_id = cfg.chain_id,
         shadow_mode = cfg.shadow_mode,
         skip_preflight_sim = cfg.skip_preflight_sim,
+        enable_local_revm = cfg.enable_local_revm,
+        drain_quiet_ms = cfg.block_drain_quiet_ms,
+        drain_max_ms = cfg.block_drain_max_ms,
         enable_intents = cfg.enable_intents,
         min_profit = %format_eth(cfg.min_profit_wei),
-        http_rpc = %cfg.http_rpc_url,
-        ws_rpc = %cfg.ws_rpc_url,
+        http_rpc = %redact_rpc_url(&cfg.http_rpc_url),
+        ws_rpc = %redact_rpc_url(&cfg.ws_rpc_url),
         "Starting Base Dual-Engine Solver (DEX Arb + UniswapX Intents)"
     );
 
-    // 可选初始化链上执行客户端（若配置了合约地址与热钱包私钥，即使在 Shadow Mode 下也可做真实 eth_call 预模拟）
+    let local_revm_db = cfg
+        .enable_local_revm
+        .then(|| Arc::new(RwLock::new(HotMemDb::new())));
+    let latest_block_number = Arc::new(AtomicU64::new(0));
+
+    // 可选初始化链上执行客户端（支持多 EOA 并发池、按池自适应竞价与块高对齐远程预模拟）
     let executor_client = match (&cfg.executor_address, &cfg.private_key) {
         (Some(addr), Some(pk)) => {
-            let client = ArbExecutorClient::new(
+            let mut client = ArbExecutorClient::new(
                 cfg.chain_id,
                 cfg.http_rpc_url.clone(),
                 &cfg.broadcast_rpc_urls,
@@ -1008,14 +1383,26 @@ async fn main() -> Result<()> {
                 cfg.max_priority_fee_wei,
                 cfg.profit_bribe_bps,
                 cfg.skip_preflight_sim,
-            )?;
+            )?
+            .with_extra_signers(&cfg.extra_private_keys)?
+            .with_adaptive_bidding(cfg.adaptive_bidding, cfg.max_bribe_bps)
+            .with_latest_block(Arc::clone(&latest_block_number));
+            if let Some(ref db) = local_revm_db {
+                client = client.with_local_db(Arc::clone(db));
+            }
             info!(
                 executor = %addr,
-                signer = %client.signer_address(),
+                primary_signer = %client.signer_address(),
+                signer_pool_size = client.signer_count(),
                 broadcast_nodes = client.broadcast_node_count(),
+                adaptive_bidding = cfg.adaptive_bidding,
+                base_bribe_bps = cfg.profit_bribe_bps,
+                max_bribe_bps = cfg.max_bribe_bps,
+                intent_bribe_bps = cfg.intent_bribe_bps,
                 shadow_mode = cfg.shadow_mode,
                 skip_preflight_sim = cfg.skip_preflight_sim,
-                "ArbExecutorClient ready (persistent pool + raw EIP-1559 signing)"
+                local_revm = local_revm_db.is_some(),
+                "ArbExecutorClient ready (multi-EOA pool + adaptive PGA + raw EIP-1559 signing)"
             );
             Some(Arc::new(client))
         }
@@ -1027,7 +1414,7 @@ async fn main() -> Result<()> {
         }
     };
 
-    // 1. 一次性拉取白名单池子初始状态（含 V3 周边 Tick 深度）
+    // 1. 初始化基础 RPC、7x24 运维组件与链上费率（先完成轻量初始化，再启动零盲窗 WS 引导）
     let http_provider =
         ProviderBuilder::new().connect_client(build_http_rpc_client(&cfg.http_rpc_url)?);
     let token_pairs = default_base_token_pairs();
@@ -1036,28 +1423,13 @@ async fn main() -> Result<()> {
         allowed_tokens.insert(a);
         allowed_tokens.insert(b);
     }
-
-    let initial_store = load_initial_pools(&http_provider, &token_pairs).await?;
-
-    // 2. 构建多本位（WETH / USDC / cbBTC / AERO）2~3 跳套利路径图（自动旋转去重）
     let base_tokens = vec![
         base_addresses::WETH,
         base_addresses::USDC,
         base_addresses::CBBTC,
         base_addresses::AERO,
     ];
-    let initial_graph = ArbGraph::build_multi_base(&initial_store, &base_tokens);
-    info!(
-        pools = initial_store.len(),
-        base_tokens = initial_graph.base_tokens.len(),
-        cycles = initial_graph.cycles.len(),
-        "Built multi-base arbitrage graph (WETH/USDC/cbBTC/AERO, 2-hop & 3-hop)"
-    );
 
-    let store = Arc::new(RwLock::new(initial_store));
-    let arb_graph = Arc::new(RwLock::new(Arc::new(initial_graph)));
-
-    // 2.5 初始化 7x24 运维组件：Prometheus 指标、JSONL 持久化账本与外部告警
     let metrics = Arc::new(SolverMetrics::new());
     if let Some(ref bind_addr) = cfg.metrics_bind_addr {
         spawn_metrics_server(bind_addr.clone(), Arc::clone(&metrics));
@@ -1074,7 +1446,6 @@ async fn main() -> Result<()> {
     );
     let in_flight_txs = Arc::new(AtomicUsize::new(0));
 
-    // 3. 初始化实时 Base Fee（后续由 WS newHeads 每块 2s 推送刷新）、OP Stack L1 Data Fee、最新块号与热钱包余额
     let initial_gas_price = http_provider.get_gas_price().await.unwrap_or(10_000_000);
     let gas_price_wei = Arc::new(AtomicU64::new(initial_gas_price as u64));
     metrics
@@ -1092,23 +1463,187 @@ async fn main() -> Result<()> {
     metrics
         .l1_data_fee_wei
         .store(initial_l1_u64, Ordering::Relaxed);
-    let initial_block = http_provider.get_block_number().await.unwrap_or(0);
-    let latest_block_number = Arc::new(AtomicU64::new(initial_block));
-    metrics.latest_block.store(initial_block, Ordering::Relaxed);
+
+    // 2. 零盲窗冷启动：先连 WS 订阅并缓冲日志 -> 锚定单一块高并发 Multicall3 快照 -> 重放 >snapshot_block 日志并建图
+    let (initial_store, initial_graph, initial_ws_session) = match bootstrap_ws_and_snapshot(
+        &cfg.http_rpc_url,
+        &cfg.ws_rpc_url,
+        &token_pairs,
+        &base_tokens,
+        None,
+        &gas_price_wei,
+        &latest_block_number,
+        &metrics,
+    )
+    .await
+    {
+        Ok(sess) => {
+            let st = sess.store.clone();
+            let gr = sess.graph.clone();
+            latest_block_number.fetch_max(sess.snapshot_block, Ordering::Relaxed);
+            metrics
+                .latest_block
+                .fetch_max(sess.snapshot_block, Ordering::Relaxed);
+            (st, gr, Some(sess))
+        }
+        Err(e) => {
+            warn!(
+                error = %e,
+                "Zero-gap WS bootstrap failed on startup; falling back to concurrent HTTP snapshot (WS loop will reconnect)"
+            );
+            let st = load_initial_pools(&http_provider, &token_pairs).await?;
+            let gr = ArbGraph::build_multi_base(&st, &base_tokens);
+            let blk = http_provider.get_block_number().await.unwrap_or(0);
+            latest_block_number.fetch_max(blk, Ordering::Relaxed);
+            metrics.latest_block.fetch_max(blk, Ordering::Relaxed);
+            (st, gr, None)
+        }
+    };
+
+    info!(
+        pools = initial_store.len(),
+        base_tokens = initial_graph.base_tokens.len(),
+        cycles = initial_graph.cycles.len(),
+        "Built multi-base arbitrage graph (WETH/USDC/cbBTC/AERO, 2-hop & 3-hop)"
+    );
+
+    let store = Arc::new(RwLock::new(initial_store));
+    let arb_graph = Arc::new(RwLock::new(Arc::new(initial_graph)));
+
+    // 3.5 可选启动本地 revm HotMemDb 后台状态预热与块级 prestateTracer StateDiff 同步协程
+    if let Some(ref db_arc) = local_revm_db {
+        let trace_rpc = cfg
+            .trace_http_rpc_url
+            .clone()
+            .unwrap_or_else(|| cfg.http_rpc_url.clone());
+        let db_bg = Arc::clone(db_arc);
+        let blk_bg = Arc::clone(&latest_block_number);
+        let mut watched: HashSet<Address> = {
+            let guard = store.read().await;
+            guard.addresses().into_iter().collect()
+        };
+        watched.extend(allowed_tokens.iter().copied());
+        watched.insert(base_addresses::UNISWAPX_PRIORITY_ORDER_REACTOR);
+        watched.insert(base_addresses::PERMIT2);
+        if let Some(exec_addr) = cfg.executor_address {
+            watched.insert(exec_addr);
+        }
+        let hydrate_list: Vec<Address> = watched.iter().copied().collect();
+
+        tokio::spawn(async move {
+            let Ok(rpc_client) = build_http_rpc_client(&trace_rpc) else {
+                warn!(rpc = %trace_rpc, "[LOCAL REVM] Invalid TRACE_HTTP_RPC; falling back to remote eth_call");
+                return;
+            };
+            let provider = ProviderBuilder::new().connect_client(rpc_client);
+            let start_blk = blk_bg.load(Ordering::Relaxed);
+            // 网络拉取在锁外执行，仅在微秒级内存写入时持写锁，绝不阻塞热路径 revm 模拟
+            match fetch_accounts_from_rpc(
+                &provider,
+                &hydrate_list,
+                (start_blk > 0).then_some(start_blk),
+            )
+            .await
+            {
+                Ok(accounts) => {
+                    let cnt = accounts.len();
+                    let mut db_guard = db_bg.write().await;
+                    for acct in accounts {
+                        db_guard.insert_account(
+                            acct.address,
+                            acct.balance,
+                            acct.nonce,
+                            acct.bytecode,
+                        );
+                    }
+                    if start_blk > 0 {
+                        db_guard.set_synced_block(start_blk);
+                    }
+                    info!(
+                        accounts = cnt,
+                        block = start_blk,
+                        rpc = %trace_rpc,
+                        "[LOCAL REVM] Hydrated initial contract bytecodes into HotMemDb"
+                    );
+                }
+                Err(e) => warn!(
+                    error = %e,
+                    "[LOCAL REVM] Initial bytecode hydration failed (will retry via StateDiff)"
+                ),
+            }
+
+            let mut last_synced = start_blk;
+            let mut consecutive_trace_errors = 0u32;
+            let mut ticker = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                ticker.tick().await;
+                let cur_blk = blk_bg.load(Ordering::Relaxed);
+                if cur_blk == 0 || cur_blk <= last_synced {
+                    continue;
+                }
+                match fetch_block_prestate_diff(&provider, cur_blk).await {
+                    Ok(trace_val) => {
+                        let updated = {
+                            let mut db_guard = db_bg.write().await;
+                            db_guard.apply_prestate_diff(cur_blk, &trace_val, Some(&watched))
+                        };
+                        last_synced = cur_blk;
+                        consecutive_trace_errors = 0;
+                        if updated > 0 {
+                            tracing::debug!(
+                                block = cur_blk,
+                                updated,
+                                "[LOCAL REVM] Synced block prestateTracer diff"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        consecutive_trace_errors += 1;
+                        if consecutive_trace_errors == 1 || consecutive_trace_errors % 20 == 0 {
+                            warn!(
+                                block = cur_blk,
+                                errors = consecutive_trace_errors,
+                                error = %e,
+                                "[LOCAL REVM] prestateTracer diff sync unavailable; automatically falling back to remote eth_call"
+                            );
+                        }
+                        if consecutive_trace_errors >= 5 {
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                        }
+                    }
+                }
+            }
+        });
+    }
     let wallet_balance_wei: Arc<RwLock<Option<U256>>> = Arc::new(RwLock::new(None));
     let signer_addr_opt = executor_client.as_ref().map(|c| c.signer_address());
+    let extra_signer_addrs: Vec<Address> = executor_client
+        .as_ref()
+        .map(|c| c.signer_addresses().into_iter().skip(1).collect())
+        .unwrap_or_default();
 
     let risk_cfg = RiskConfig {
         max_daily_loss_wei: cfg.max_daily_loss_wei,
+        max_gas_price_wei: cfg.max_base_fee_wei,
         ..Default::default()
     };
     let min_wallet_alert_wei = risk_cfg.min_wallet_eth_wei;
 
     if let Some(addr) = signer_addr_opt {
         if let Ok(bal) = http_provider.get_balance(addr).await {
-            info!(wallet = %addr, balance = %format_eth(bal), "Hot wallet initial ETH balance");
+            info!(wallet = %addr, balance = %format_eth(bal), "Primary hot wallet initial ETH balance");
             metrics.set_wallet_eth(bal);
             *wallet_balance_wei.write().await = Some(bal);
+        }
+    }
+    for (i, addr) in extra_signer_addrs.iter().enumerate() {
+        if let Ok(bal) = http_provider.get_balance(*addr).await {
+            info!(
+                signer_idx = i + 1,
+                wallet = %addr,
+                balance = %format_eth(bal),
+                "Secondary EOA pool wallet initial ETH balance"
+            );
         }
     }
 
@@ -1119,86 +1654,160 @@ async fn main() -> Result<()> {
         let store_bg = Arc::clone(&store);
         let metrics_bg = Arc::clone(&metrics);
         let alerts_bg = alerts.clone();
+        let exec_bg = executor_client.clone();
+        let shadow_mode_bg = cfg.shadow_mode;
+        let auto_refill_trigger_bg = cfg.auto_gas_refill_trigger_wei;
+        let aero_fee_refresh_secs = cfg.aero_fee_refresh_secs;
         let http_rpc_bg = cfg.http_rpc_url.clone();
         tokio::spawn(async move {
             let Ok(rpc_client) = build_http_rpc_client(&http_rpc_bg) else {
                 return;
             };
             let provider = ProviderBuilder::new().connect_client(rpc_client);
-            let mut ticker = tokio::time::interval(Duration::from_secs(60));
-            let mut tick_count: u64 = 0;
-            ticker.tick().await;
+            let mut slow_ticker = tokio::time::interval(Duration::from_secs(60));
+            slow_ticker.tick().await;
+            let mut aero_fee_ticker = if aero_fee_refresh_secs > 0 {
+                let mut t = tokio::time::interval(Duration::from_secs(aero_fee_refresh_secs.max(5)));
+                t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                t.tick().await;
+                Some(t)
+            } else {
+                None
+            };
             loop {
-                ticker.tick().await;
-                tick_count += 1;
-                match provider.get_gas_price().await {
-                    Ok(gp) => {
-                        gas_price_bg.store(gp as u64, Ordering::Relaxed);
-                        metrics_bg.base_fee_wei.store(gp as u64, Ordering::Relaxed);
+                tokio::select! {
+                    _ = slow_ticker.tick() => {
+                        match provider.get_gas_price().await {
+                            Ok(gp) => {
+                                gas_price_bg.store(gp as u64, Ordering::Relaxed);
+                                metrics_bg.base_fee_wei.store(gp as u64, Ordering::Relaxed);
+                            }
+                            Err(e) => warn!(error = %e, "Gas price refresh failed"),
+                        }
+                        match fetch_base_l1_data_fee_wei(&provider, 480).await {
+                            Ok(l1) => {
+                                let l1_u64 = l1.min(u64::MAX as u128) as u64;
+                                l1_fee_bg.store(l1_u64, Ordering::Relaxed);
+                                metrics_bg.l1_data_fee_wei.store(l1_u64, Ordering::Relaxed);
+                            }
+                            Err(e) => warn!(error = %e, "Base GasPriceOracle L1 fee refresh failed"),
+                        }
+                        if let Some(addr) = signer_addr_opt {
+                            match provider.get_balance(addr).await {
+                                Ok(bal) => {
+                                    metrics_bg.set_wallet_eth(bal);
+                                    *bal_bg.write().await = Some(bal);
+
+                                    // 实盘热钱包余额跌破自补充触发线时，尝试通过合约 refillOperatorGas() 解包沉淀 WETH 自动补气
+                                    if !shadow_mode_bg
+                                        && !auto_refill_trigger_bg.is_zero()
+                                        && bal < auto_refill_trigger_bg
+                                    {
+                                        if let Some(ref client) = exec_bg {
+                                            let cur_bf = gas_price_bg.load(Ordering::Relaxed) as u128;
+                                            match client.try_refill_operator_gas(cur_bf).await {
+                                                Ok(Some((tx_hash, nonce, refilled_wei))) => {
+                                                    alerts_bg.notify(
+                                                        "operator_gas_refilled",
+                                                        AlertLevel::Info,
+                                                        "Hot Wallet Gas Auto-Refilled",
+                                                        format!(
+                                                            "Refilled {} to {} via tx {:#x} (nonce {})",
+                                                            format_eth(refilled_wei),
+                                                            addr,
+                                                            tx_hash,
+                                                            nonce
+                                                        ),
+                                                    );
+                                                }
+                                                Ok(None) => {}
+                                                Err(e) => warn!(
+                                                    error = %e,
+                                                    "Hot wallet auto gas refill attempt failed"
+                                                ),
+                                            }
+                                        }
+                                    }
+
+                                    if bal < min_wallet_alert_wei {
+                                        alerts_bg.notify(
+                                            "low_wallet_balance",
+                                            AlertLevel::Warn,
+                                            "Hot Wallet Low ETH Balance",
+                                            format!(
+                                                "Wallet {} balance {} < floor {}",
+                                                addr,
+                                                format_eth(bal),
+                                                format_eth(min_wallet_alert_wei)
+                                            ),
+                                        );
+                                    }
+                                }
+                                Err(e) => warn!(error = %e, "Hot wallet balance refresh failed"),
+                            }
+                        }
+                        for (i, extra_addr) in extra_signer_addrs.iter().enumerate() {
+                            if let Ok(bal) = provider.get_balance(*extra_addr).await {
+                                if bal < min_wallet_alert_wei {
+                                    alerts_bg.notify(
+                                        format!("low_extra_wallet_balance_{}", i + 1),
+                                        AlertLevel::Warn,
+                                        "Secondary EOA Low ETH Balance",
+                                        format!(
+                                            "Secondary signer #{} ({}) balance {} < floor {}",
+                                            i + 1,
+                                            extra_addr,
+                                            format_eth(bal),
+                                            format_eth(min_wallet_alert_wei)
+                                        ),
+                                    );
+                                }
+                            }
+                        }
                     }
-                    Err(e) => warn!(error = %e, "Gas price refresh failed"),
-                }
-                match fetch_base_l1_data_fee_wei(&provider, 480).await {
-                    Ok(l1) => {
-                        let l1_u64 = l1.min(u64::MAX as u128) as u64;
-                        l1_fee_bg.store(l1_u64, Ordering::Relaxed);
-                        metrics_bg.l1_data_fee_wei.store(l1_u64, Ordering::Relaxed);
-                    }
-                    Err(e) => warn!(error = %e, "Base GasPriceOracle L1 fee refresh failed"),
-                }
-                if let Some(addr) = signer_addr_opt {
-                    match provider.get_balance(addr).await {
-                        Ok(bal) => {
-                            metrics_bg.set_wallet_eth(bal);
-                            *bal_bg.write().await = Some(bal);
-                            if bal < min_wallet_alert_wei {
-                                alerts_bg.notify(
-                                    "low_wallet_balance",
-                                    AlertLevel::Warn,
-                                    "Hot Wallet Low ETH Balance",
-                                    format!(
-                                        "Wallet {} balance {} < floor {}",
-                                        addr,
-                                        format_eth(bal),
-                                        format_eth(min_wallet_alert_wei)
-                                    ),
+                    // 高频刷新所有 Aerodrome Slipstream 动态费率（单次 Multicall3），仅就地更新 PoolStore，零整图深拷贝
+                    _ = async {
+                        match aero_fee_ticker.as_mut() {
+                            Some(t) => t.tick().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        let aero_cl_addrs: Vec<Address> = {
+                            let guard = store_bg.read().await;
+                            guard
+                                .all_pools()
+                                .filter_map(|p| match p {
+                                    DexPool::UniswapV3(v3)
+                                        if v3.protocol == DexProtocol::AerodromeSlipstream =>
+                                    {
+                                        Some(v3.address)
+                                    }
+                                    _ => None,
+                                })
+                                .collect()
+                        };
+                        if !aero_cl_addrs.is_empty() {
+                            let updates = refresh_aerodrome_cl_fees(&provider, &aero_cl_addrs).await;
+                            let mut changed_count = 0usize;
+                            {
+                                let mut guard = store_bg.write().await;
+                                for (addr, new_fee) in updates {
+                                    if let Some(DexPool::UniswapV3(v3)) = guard.get_mut(&addr) {
+                                        if v3.fee_pips != new_fee {
+                                            v3.fee_pips = new_fee;
+                                            changed_count += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            if changed_count > 0 {
+                                info!(
+                                    changed = changed_count,
+                                    total = aero_cl_addrs.len(),
+                                    interval_secs = aero_fee_refresh_secs,
+                                    "Refreshed Aerodrome Slipstream dynamic fees in PoolStore"
                                 );
                             }
-                        }
-                        Err(e) => warn!(error = %e, "Hot wallet balance refresh failed"),
-                    }
-                }
-
-                // 每 5 分钟刷新一次所有 Aerodrome Slipstream 池子的动态费率（Multicall3 批量）
-                if tick_count % 5 == 0 {
-                    let aero_cl_addrs: Vec<Address> = {
-                        let guard = store_bg.read().await;
-                        guard
-                            .all_pools()
-                            .filter_map(|p| match p {
-                                DexPool::UniswapV3(v3)
-                                    if v3.protocol == DexProtocol::AerodromeSlipstream =>
-                                {
-                                    Some(v3.address)
-                                }
-                                _ => None,
-                            })
-                            .collect()
-                    };
-                    if !aero_cl_addrs.is_empty() {
-                        let updates = refresh_aerodrome_cl_fees(&provider, &aero_cl_addrs).await;
-                        let mut changed = 0usize;
-                        let mut guard = store_bg.write().await;
-                        for (addr, new_fee) in updates {
-                            if let Some(DexPool::UniswapV3(v3)) = guard.get_mut(&addr) {
-                                if v3.fee_pips != new_fee {
-                                    v3.fee_pips = new_fee;
-                                    changed += 1;
-                                }
-                            }
-                        }
-                        if changed > 0 {
-                            info!(changed, total = aero_cl_addrs.len(), "Refreshed Aerodrome Slipstream dynamic fees");
                         }
                     }
                 }
@@ -1206,7 +1815,7 @@ async fn main() -> Result<()> {
         });
     }
 
-    // 4. 启动引擎 A：WebSocket 事件驱动池子同步 + Reorg 自愈 + newHeads 实时 baseFee 追踪循环
+    // 4. 启动引擎 A：零盲窗 WebSocket 事件驱动池子同步 + Reorg 原地自愈 + newHeads 实时 baseFee 追踪循环
     let (event_tx, mut event_rx) = mpsc::channel(256);
     {
         let ws_store = Arc::clone(&store);
@@ -1232,6 +1841,7 @@ async fn main() -> Result<()> {
                 ws_block_num,
                 ws_alerts,
                 ws_metrics,
+                initial_ws_session,
             )
             .await;
         });
@@ -1303,8 +1913,10 @@ async fn main() -> Result<()> {
     let verify_sem = Arc::new(Semaphore::new(4));
     let intent_sem = Arc::new(Semaphore::new(4));
     let tick_refresh_sem = Arc::new(Semaphore::new(2));
+    let aero_fee_sem = Arc::new(Semaphore::new(2));
     let mut in_flight_pools: HashMap<Address, usize> = HashMap::new();
     let mut tick_refresh_cooldown: HashMap<Address, Instant> = HashMap::new();
+    let mut aero_fee_cooldown: HashMap<Address, Instant> = HashMap::new();
     let mut latest_seen_block: u64 = 0;
 
     let shutdown_signal = async {
@@ -1353,53 +1965,35 @@ async fn main() -> Result<()> {
                 break;
             }
 
-            // ---------- 分支 A：DEX 池子价格变动 -> 同块合批排空 + 纯内存微秒求解 + 异步核验 ----------
+            // ---------- 分支 A：DEX 池子价格变动 -> 同块自适应静默排空 + 纯内存微秒求解 + 异步核验 ----------
             Some(ev) = event_rx.recv() => {
-                metrics.events_processed.fetch_add(1, Ordering::Relaxed);
-                // 1. 极短等待 2ms 排空同一网络包突发到达的同块 WS 日志并完成 apply_log，
-                //    在避免「块内中间态」与压低端到端触发延迟之间取得平衡。
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                let quiet_window = Duration::from_millis(cfg.block_drain_quiet_ms);
+                let max_wait = Duration::from_millis(cfg.block_drain_max_ms);
+                let drained = drain_block_event_batch(
+                    ev,
+                    &mut event_rx,
+                    &mut latest_seen_block,
+                    quiet_window,
+                    max_wait,
+                )
+                .await;
 
-                let loop_start = Instant::now();
-                let mut batch_pools: HashSet<Address> = HashSet::new();
-                let mut batch_block = ev.block_number;
-                let mut latest_received_at = ev.received_at;
-
-                if let Some(ev_block) = ev.block_number {
-                    if ev_block < latest_seen_block {
-                        shadow.record_stale_drop();
-                    } else {
-                        if ev_block > latest_seen_block {
-                            latest_seen_block = ev_block;
-                        }
-                        batch_pools.insert(ev.pool_address);
-                    }
-                } else {
-                    batch_pools.insert(ev.pool_address);
+                metrics
+                    .events_processed
+                    .fetch_add(drained.events_merged, Ordering::Relaxed);
+                for _ in 0..drained.stale_dropped {
+                    shadow.record_stale_drop();
                 }
 
-                // 排空通道中所有已就绪事件，合并受影响池子
-                while let Ok(next_ev) = event_rx.try_recv() {
-                    if let Some(nb) = next_ev.block_number {
-                        if nb < latest_seen_block {
-                            shadow.record_stale_drop();
-                            continue;
-                        }
-                        if nb > latest_seen_block {
-                            latest_seen_block = nb;
-                        }
-                        batch_block = Some(batch_block.map_or(nb, |cur| cur.max(nb)));
-                    }
-                    if next_ev.received_at > latest_received_at {
-                        latest_received_at = next_ev.received_at;
-                    }
-                    batch_pools.insert(next_ev.pool_address);
-                }
+                let batch_pools = drained.batch_pools;
+                let batch_block = drained.batch_block;
+                let latest_received_at = drained.latest_received_at;
 
                 if batch_pools.is_empty() {
                     continue;
                 }
 
+                let loop_start = Instant::now();
                 let queue_ms = loop_start
                     .saturating_duration_since(latest_received_at)
                     .as_millis() as u64;
@@ -1409,20 +2003,25 @@ async fn main() -> Result<()> {
                 let est_gas_cost = current_gas_price * U256::from(cfg.estimated_gas_units)
                     + U256::from(cur_l1_fee_wei);
 
-                // 2. 极速拍取轻量化只读快照并立刻释放 store/graph 读锁，避免计算期间卡死 WS 写入；
+                // 2. 极速拍取轻量化只读快照并立刻释放 store/graph 读锁，避免计算及后续核验期间卡死 WS 写入；
                 //    将 CPU 密集型寻优卸载至 tokio::task::spawn_blocking 线程池，零阻塞异步调度器。
                 let graph_arc = Arc::clone(&*arb_graph.read().await);
-                let store_snapshot = store.read().await.clone();
+                let store_snapshot = Arc::new(store.read().await.clone());
+                let opt_snapshot = Arc::clone(&store_snapshot);
                 let batch_pools_for_opt = batch_pools;
-                let (evaluated_count, v3_refresh_list, top_opps) = tokio::task::spawn_blocking(
+                let (evaluated_count, v3_refresh_list, aero_cl_moved_pools, top_opps) = tokio::task::spawn_blocking(
                     move || {
                         let affected =
                             graph_arc.affected_cycles_for_pools(&batch_pools_for_opt);
                         let eval_cnt = affected.len();
 
                         let mut refreshes = Vec::new();
+                        let mut aero_cl_moved = Vec::new();
                         for &pool_addr in &batch_pools_for_opt {
-                            if let Some(DexPool::UniswapV3(v3)) = store_snapshot.get(&pool_addr) {
+                            if let Some(DexPool::UniswapV3(v3)) = opt_snapshot.get(&pool_addr) {
+                                if v3.protocol == DexProtocol::AerodromeSlipstream {
+                                    aero_cl_moved.push(v3.address);
+                                }
                                 if v3.needs_tick_refresh() {
                                     refreshes.push((
                                         v3.protocol,
@@ -1434,17 +2033,24 @@ async fn main() -> Result<()> {
                             }
                         }
 
-                        let all_opps: Vec<ArbOpportunity> = if affected.is_empty() {
+                        // O(1) f64 边际现货汇率快筛：微秒级淘汰 98%+ 零滑点也亏损的死环路，仅对真正有价差的候选跑精确 U256/U512 寻优
+                        let spot_table = SpotRateTable::from_store(&opt_snapshot);
+                        let candidates: Vec<_> = affected
+                            .into_iter()
+                            .filter(|cycle| spot_table.could_be_profitable(cycle))
+                            .collect();
+
+                        let all_opps: Vec<ArbOpportunity> = if candidates.is_empty() {
                             Vec::new()
-                        } else if affected.len() >= 128 {
-                            let store_ref = &store_snapshot;
+                        } else if candidates.len() >= 128 {
+                            let store_ref: &PoolStore = opt_snapshot.as_ref();
                             let workers = std::thread::available_parallelism()
                                 .map(|n| n.get())
                                 .unwrap_or(4)
                                 .clamp(2, 8);
-                            let chunk_size = affected.len().div_ceil(workers).max(64);
+                            let chunk_size = candidates.len().div_ceil(workers).max(64);
                             std::thread::scope(|s| {
-                                let handles: Vec<_> = affected
+                                let handles: Vec<_> = candidates
                                     .chunks(chunk_size)
                                     .map(|chunk| {
                                         s.spawn(move || {
@@ -1464,21 +2070,54 @@ async fn main() -> Result<()> {
                                     .collect()
                             })
                         } else {
-                            affected
+                            candidates
                                 .iter()
                                 .filter_map(|cycle| {
-                                    optimize_cycle(&store_snapshot, cycle, est_gas_cost)
+                                    optimize_cycle(&opt_snapshot, cycle, est_gas_cost)
                                 })
                                 .collect()
                         };
-                        (eval_cnt, refreshes, select_non_overlapping_top_k(all_opps, 3))
+                        (
+                            eval_cnt,
+                            refreshes,
+                            aero_cl_moved,
+                            select_non_overlapping_top_k(all_opps, 3),
+                        )
                     },
                 )
                 .await
-                .unwrap_or_else(|_| (0, Vec::new(), Vec::new()));
+                .unwrap_or_else(|_| (0, Vec::new(), Vec::new(), Vec::new()));
                 shadow.record_event(evaluated_count);
                 let after_opt = Instant::now();
                 let opt_ms = after_opt.saturating_duration_since(loop_start).as_millis() as u64;
+
+                // 2.5 事件驱动即时刷新本批发生交易的 Aerodrome Slipstream 动态费率（2s 冷却 = 约 1 块，消除 15s 滞后假信号）
+                if !aero_cl_moved_pools.is_empty() {
+                    let now_fee = Instant::now();
+                    let due_pools: Vec<Address> = aero_cl_moved_pools
+                        .into_iter()
+                        .filter(|addr| {
+                            aero_fee_cooldown
+                                .get(addr)
+                                .map(|t| {
+                                    now_fee.duration_since(*t)
+                                        >= Duration::from_secs(AERO_FEE_EVENT_COOLDOWN_SECS)
+                                })
+                                .unwrap_or(true)
+                        })
+                        .collect();
+                    if !due_pools.is_empty() {
+                        for &addr in &due_pools {
+                            aero_fee_cooldown.insert(addr, now_fee);
+                        }
+                        spawn_aero_fee_refresh(
+                            http_provider.clone(),
+                            Arc::clone(&aero_fee_sem),
+                            Arc::clone(&store),
+                            due_pools,
+                        );
+                    }
+                }
 
                 // 3. 若 V3 / Aerodrome Slipstream 价格接近或越出已加载 Tick 窗口，后台异步热补拉（带每池 30s 冷却）
                 for (proto, pool_addr, tick_spacing, cur_tick) in v3_refresh_list {
@@ -1534,13 +2173,14 @@ async fn main() -> Result<()> {
                                 Arc::clone(&verify_sem),
                                 arb_worker_tx.clone(),
                                 tx_tracker_tx.clone(),
-                                Arc::clone(&store),
+                                Arc::clone(&store_snapshot),
                                 Arc::clone(client),
                                 Arc::clone(&risk_guard),
                                 Arc::clone(&wallet_balance_wei),
                                 batch_key.clone(),
                                 trigger_pool,
                                 batch_block,
+                                drained.events_merged,
                                 latest_received_at,
                                 after_opt,
                                 queue_ms,
@@ -1570,12 +2210,14 @@ async fn main() -> Result<()> {
                         arb_worker_tx.clone(),
                         tx_tracker_tx.clone(),
                         Arc::clone(&store),
+                        Arc::clone(&store_snapshot),
                         executor_client.clone(),
                         Arc::clone(&risk_guard),
                         Arc::clone(&wallet_balance_wei),
                         route_key.clone(),
                         trigger_pool,
                         batch_block,
+                        drained.events_merged,
                         latest_received_at,
                         after_opt,
                         queue_ms,
@@ -1625,19 +2267,25 @@ async fn main() -> Result<()> {
                     if !should_eval {
                         continue;
                     }
-                    intent_cache.mark_evaluated(order.order_hash.clone(), order.deadline, now_inst);
+                    intent_cache.mark_evaluated(
+                        order.order_hash.clone(),
+                        order.deadline,
+                        cur_blk,
+                        now_inst,
+                    );
                     if is_first_time {
                         intent_shadow.record_unique_order();
                     }
 
                     let plan_opt = {
                         let guard = store.read().await;
-                        solve_intent(
+                        solve_intent_with_min_profit(
                             &guard,
                             &order,
                             cfg.max_priority_fee_wei,
                             est_gas_cost,
-                            cfg.profit_bribe_bps,
+                            cfg.intent_bribe_bps,
+                            cfg.min_profit_wei,
                         )
                     };
 
@@ -1649,6 +2297,14 @@ async fn main() -> Result<()> {
                         continue;
                     }
                     intent_shadow.record_local_hit();
+
+                    // 与引擎 A 共享池子粒度在途锁，杜绝 DEX 套利与 UniswapX 吃单同块撞击同一池子自相残杀
+                    let intent_pools: Vec<Address> =
+                        plan.hops.iter().map(|h| h.pool_address).collect();
+                    if has_inflight_pool(&in_flight_pools, &intent_pools) {
+                        shadow.record_inflight_skip();
+                        continue;
+                    }
 
                     // 异步派发 QuoterV2 复核与合约模拟/发单，绝不阻塞 DEX WS 主事件循环
                     let dispatched = spawn_intent_verify_and_exec(
@@ -1667,7 +2323,9 @@ async fn main() -> Result<()> {
                         cfg.shadow_mode,
                         plan,
                     );
-                    if !dispatched {
+                    if dispatched {
+                        acquire_inflight_pools(&mut in_flight_pools, &intent_pools);
+                    } else {
                         warn!(
                             order_hash = %order.order_hash,
                             "[INTENT SKIPPED] Too many concurrent intent verifications in flight"
@@ -1714,6 +2372,7 @@ async fn main() -> Result<()> {
                         onchain_gross,
                         onchain_net,
                         ticks_crossed,
+                        hop_diffs,
                     } => {
                         let block_lag = msg
                             .event_block
@@ -1723,6 +2382,7 @@ async fn main() -> Result<()> {
                             event_block = ?msg.event_block,
                             verified_block,
                             block_lag = ?block_lag,
+                            events_merged = msg.events_merged,
                             queue_ms = msg.queue_ms,
                             opt_ms = msg.opt_ms,
                             quoter_ms = msg.quoter_ms,
@@ -1734,6 +2394,7 @@ async fn main() -> Result<()> {
                             onchain_gross = %format_eth(onchain_gross),
                             onchain_net = %format_eth(onchain_net),
                             ticks_crossed,
+                            hop_diffs = %hop_diffs,
                             route = %msg.route_desc,
                             "[QUOTER VERIFIED] REAL on-chain profitable arbitrage!"
                         );
@@ -1744,6 +2405,7 @@ async fn main() -> Result<()> {
                         onchain_gross,
                         onchain_net,
                         ticks_crossed,
+                        hop_diffs,
                     } => {
                         let block_lag = msg
                             .event_block
@@ -1752,6 +2414,7 @@ async fn main() -> Result<()> {
                             event_block = ?msg.event_block,
                             verified_block,
                             block_lag = ?block_lag,
+                            events_merged = msg.events_merged,
                             queue_ms = msg.queue_ms,
                             opt_ms = msg.opt_ms,
                             quoter_ms = msg.quoter_ms,
@@ -1763,6 +2426,7 @@ async fn main() -> Result<()> {
                             onchain_gross = %format_eth(onchain_gross),
                             onchain_net = %format_eth(onchain_net),
                             ticks_crossed,
+                            hop_diffs = %hop_diffs,
                             route = %msg.route_desc,
                             "[QUOTER REJECTED] Offline estimate optimistic (ticks crossed or price moved)"
                         );
@@ -1789,6 +2453,9 @@ async fn main() -> Result<()> {
 
             // ---------- 分支 E：后台异步 UniswapX 意图核验 Worker 回传结果 ----------
             Some(msg) = intent_worker_rx.recv() => {
+                if msg.release_pools_now {
+                    release_inflight_pools(&mut in_flight_pools, &msg.pools);
+                }
                 match msg.outcome {
                     IntentWorkerOutcome::Verified {
                         real_net_eth,
@@ -1858,5 +2525,57 @@ mod tests {
         release_inflight_pools(&mut inflight, &batch);
         assert!(!has_inflight_pool(&inflight, &single_overlap));
         assert!(inflight.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_adaptive_quiet_window_merges_same_block_burst_and_exits_promptly() {
+        let (tx, mut rx) = mpsc::channel::<PoolUpdateEvent>(16);
+        let p1 = address!("00000000000000000000000000000000000000a1");
+        let p2 = address!("00000000000000000000000000000000000000a2");
+        let p3 = address!("00000000000000000000000000000000000000a3");
+
+        let make_ev = |pool: Address, blk: u64| PoolUpdateEvent {
+            pool_address: pool,
+            protocol: DexProtocol::UniswapV3,
+            block_number: Some(blk),
+            tx_hash: None,
+            is_reorg: false,
+            received_at: Instant::now(),
+        };
+
+        // 模拟同一区块内 3 条日志间隔 8ms 到达（旧 2ms 固定睡眠会直接切碎成 3 个块内中间态）
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(8)).await;
+            let _ = tx.send(make_ev(p2, 100)).await;
+            tokio::time::sleep(Duration::from_millis(8)).await;
+            let _ = tx.send(make_ev(p3, 100)).await;
+            // 随后保持静默，验证不会傻等到 max_wait(120ms)
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let mut latest_seen = 0u64;
+        let t0 = Instant::now();
+        let drained = drain_block_event_batch(
+            make_ev(p1, 100),
+            &mut rx,
+            &mut latest_seen,
+            Duration::from_millis(20),
+            Duration::from_millis(120),
+        )
+        .await;
+        let elapsed = t0.elapsed();
+
+        assert_eq!(drained.batch_block, Some(100));
+        assert_eq!(drained.events_merged, 3);
+        assert_eq!(drained.batch_pools.len(), 3);
+        assert!(drained.batch_pools.contains(&p1));
+        assert!(drained.batch_pools.contains(&p2));
+        assert!(drained.batch_pools.contains(&p3));
+        // 应在 ~36ms (8+8+20ms) 完成退出，远早于 120ms 上限
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "expected prompt exit after quiet window, took {:?}",
+            elapsed
+        );
     }
 }

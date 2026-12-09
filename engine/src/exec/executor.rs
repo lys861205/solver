@@ -1,23 +1,32 @@
 use alloy::consensus::{SignableTransaction, TxEip1559, TxEnvelope};
 use alloy::eips::eip2718::Encodable2718;
-use alloy::primitives::{Address, Bytes, TxKind, B256, U256};
+use alloy::eips::BlockId;
+use alloy::primitives::{Address, Bytes, TxKind, B256, U256, U512};
 use alloy::providers::{Provider, RootProvider};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::SignerSync;
 use alloy::sol;
 use alloy::sol_types::SolCall;
 use anyhow::{bail, Context, Result};
+use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, info, warn};
 
 use crate::config::base_addresses::WETH;
 use crate::dex::{DexProtocol, Pool};
 use crate::intent::solver::{estimate_value_in_weth, IntentFillPlan};
+use crate::math::u512_to_u256;
 use crate::math::v3::mul_div_rounding_up;
 use crate::rpc::build_http_rpc_client;
 use crate::rpc::store::PoolStore;
+use crate::sim::{
+    simulate_arb_packed_local, simulate_batch_arb_packed_local, simulate_fill_uniswapx_local,
+    HotMemDb, LocalSimOutcome, SimEnv,
+};
 use crate::strategy::graph::SwapHop;
 use crate::strategy::optimizer::{format_eth, ArbOpportunity};
 
@@ -52,6 +61,7 @@ sol! {
             bytes packedSteps;
             uint256 amountIn;
             uint256 minProfit;
+            uint256 ethRateWad;
         }
 
         struct SignedOrder {
@@ -81,7 +91,8 @@ sol! {
 
         function executeBatchArbPacked(
             PackedArbParams[] calldata batch,
-            uint64 maxBlockNumber
+            uint64 maxBlockNumber,
+            uint256 minTotalValueWei
         ) external returns (uint256[] memory profits);
 
         function fillUniswapX(
@@ -91,23 +102,79 @@ sol! {
             uint256 minProfit,
             uint256 maxBlockNumber
         ) external returns (uint256 profit);
+
+        function fillUniswapXPacked(
+            address reactor,
+            SignedOrder calldata signedOrder,
+            bytes calldata packedSteps,
+            uint256 minProfit,
+            uint64 maxBlockNumber
+        ) external returns (uint256 profit);
+
+        function refillOperatorGas() external returns (uint256 refilled);
     }
 }
 
-/// 按路径跳数与协议类型动态估算套利交易的 L2 Gas 消耗（单位：gas）
+#[inline]
+fn is_v2_family(protocol: DexProtocol) -> bool {
+    matches!(
+        protocol,
+        DexProtocol::UniswapV2 | DexProtocol::AerodromeV2 | DexProtocol::AerodromeStable
+    )
+}
+
+/// 按单跳协议类型估算实际执行消耗的 L2 Gas（用于精确 `expected_gas_used`，与 `tx_gas_limit` 防 OOG 冗余解耦）
+#[inline]
+fn estimate_hop_gas_units(protocol: DexProtocol) -> u64 {
+    match protocol {
+        DexProtocol::UniswapV2 => 75_000,
+        DexProtocol::AerodromeV2 => 85_000,
+        DexProtocol::AerodromeStable => 105_000,
+        DexProtocol::UniswapV3
+        | DexProtocol::AerodromeSlipstream
+        | DexProtocol::PancakeV3
+        | DexProtocol::SushiV3 => 105_000,
+    }
+}
+
+/// 按路径跳数、协议类型与池对池直连省气模型动态估算套利交易的预期实际 L2 `gas_used`（不含防 OOG 冗余）
 pub fn estimate_arb_gas_units(hops: &[SwapHop]) -> u64 {
-    let mut gas: u64 = 45_000; // 基础交易开销 + EIP-1153 锁 + 余额校验
-    for hop in hops {
-        gas = gas.saturating_add(match hop.protocol {
-            DexProtocol::UniswapV2 | DexProtocol::AerodromeV2 => 90_000,
-            DexProtocol::AerodromeStable => 110_000,
-            DexProtocol::UniswapV3
-            | DexProtocol::AerodromeSlipstream
-            | DexProtocol::PancakeV3
-            | DexProtocol::SushiV3 => 115_000,
-        });
+    let mut gas: u64 = 42_000; // 基础交易开销 + EIP-1153 锁 + 余额校验
+    for (idx, hop) in hops.iter().enumerate() {
+        let mut hop_gas = estimate_hop_gas_units(hop.protocol);
+        // 池对池直连优化：
+        // - Hop 0 为 V3/CL 且 Hop 1 为 V2/AeroV2：V3 直接把产出打进 Hop 1 池，省去 1 次中转 transfer (~22k gas)
+        // - 任意中间跳（idx >= 2）若为 V2/AeroV2：上一跳直接把产出打进本跳池，省去 1 次中转 transfer (~22k gas)
+        if is_v2_family(hop.protocol)
+            && ((idx == 1 && !is_v2_family(hops[0].protocol)) || idx >= 2)
+        {
+            hop_gas = hop_gas.saturating_sub(22_000);
+        }
+        gas = gas.saturating_add(hop_gas);
     }
     gas
+}
+
+/// 按路径跳数与协议类型估算 UniswapX 紧凑吃单交易的预期实际 L2 `gas_used`（含懒授权复用与池对池直连）
+pub fn estimate_intent_gas_units(hops: &[SwapHop]) -> u64 {
+    let mut gas: u64 = 115_000; // PriorityOrderReactor + Permit2 + callback + 懒授权复用
+    for (idx, hop) in hops.iter().enumerate() {
+        let mut hop_gas = estimate_hop_gas_units(hop.protocol);
+        if idx >= 1 && is_v2_family(hop.protocol) {
+            hop_gas = hop_gas.saturating_sub(22_000);
+        }
+        gas = gas.saturating_add(hop_gas);
+    }
+    gas
+}
+
+/// 将预期实际 `gas_used` 放大安全防 OOG 余量作为交易 `tx_gas_limit`（仅填 `TxEip1559.gas_limit`，不参与竞价分母）
+#[inline]
+pub fn apply_gas_limit_buffer(expected_gas_used: u64, buffer_pct: u64, floor: u64) -> u64 {
+    expected_gas_used
+        .saturating_mul(buffer_pct)
+        .saturating_div(100)
+        .max(floor)
 }
 
 /// 按模拟净利润比例动态计算 EIP-1559 Priority Fee（抢占 Base 区块顶部排序）
@@ -224,6 +291,26 @@ pub fn compute_onchain_min_profit_token(
     Some(req_tok.max(U256::from(1u64)))
 }
 
+/// 计算每 `1e18` 最小单位 `base_token` 折算为 WETH wei 的保守汇率（向下取整，传给 `PackedArbParams.ethRateWad`）
+///
+/// 链上计算方式：`valWei = (profit_token * ethRateWad) / 1e18`，向下取整确保绝不高估跨本位 Batch 总价值。
+pub fn compute_eth_rate_wad(
+    base_token: Address,
+    gross_profit_token: U256,
+    gross_profit_eth: U256,
+) -> U256 {
+    let wad = U256::from(1_000_000_000_000_000_000u128);
+    if base_token == WETH || base_token.is_zero() {
+        return wad;
+    }
+    if gross_profit_token.is_zero() || gross_profit_eth.is_zero() {
+        return U256::ZERO;
+    }
+    let num = U512::from(gross_profit_eth) * U512::from(wad);
+    let q = num / U512::from(gross_profit_token);
+    u512_to_u256(q).unwrap_or(U256::ZERO)
+}
+
 /// 按 op-geth 替换交易规则计算卡单 Cancel 交易的 `(priority_fee, max_fee_per_gas)`：
 /// 同时保证两者均较原交易至少上浮 20%（满足节点 >=10% 替换门槛），且受控封顶防止失控烧气。
 pub fn compute_cancel_replacement_fees(
@@ -260,11 +347,106 @@ pub enum ExecutionOutcome {
     Executed {
         tx_hash: B256,
         nonce: u64,
+        signer_idx: usize,
         max_block_number: u64,
         priority_fee_wei: u128,
         max_fee_per_gas: u128,
         simulated_profit_wei: U256,
     },
+}
+
+/// 发单通道类型（用于在多 EOA 并发池中隔离 DEX 套利、UniswapX 意图与运维补气，消除队头阻塞）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignerLane {
+    DexArb,
+    Intent,
+    Maintenance,
+}
+
+/// 单个热钱包并发槽位（独立 Nonce 锁 + 实时在途交易计数）
+struct SignerSlot {
+    signer: PrivateKeySigner,
+    cached_nonce: Mutex<Option<u64>>,
+    in_flight: AtomicUsize,
+}
+
+/// 按池子链上竞争反馈自适应调节竞价比例的 AIMD 控制器：
+/// - 竞争性 Revert（被抢跑）时对路径池子 +500 bps（+5%），最高升至 `max_bribe_bps`；
+/// - 盈利确认时对路径池子 -200 bps（-2%），最低降至 `min_bribe_bps`，避免在低竞争长尾池长期溢价。
+pub struct AdaptiveBidder {
+    enabled: bool,
+    base_bribe_bps: u64,
+    min_bribe_bps: u64,
+    max_bribe_bps: u64,
+    pool_bribes: std::sync::RwLock<HashMap<Address, u64>>,
+}
+
+impl AdaptiveBidder {
+    pub fn new(enabled: bool, base_bribe_bps: u64, max_bribe_bps: u64) -> Self {
+        let clamped_base = base_bribe_bps.min(9_500);
+        let clamped_max = max_bribe_bps.clamp(clamped_base, 9_500);
+        let min_bribe = (clamped_base / 2).max(2_000).min(clamped_base);
+        Self {
+            enabled,
+            base_bribe_bps: clamped_base,
+            min_bribe_bps: min_bribe,
+            max_bribe_bps: clamped_max,
+            pool_bribes: std::sync::RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// 取路径上所有池子中竞争度最高的竞价比例（短板池决定 PGA 成交门槛）
+    pub fn effective_bribe_bps(&self, pools: &[Address]) -> u64 {
+        if !self.enabled || pools.is_empty() {
+            return self.base_bribe_bps;
+        }
+        let Ok(guard) = self.pool_bribes.read() else {
+            return self.base_bribe_bps;
+        };
+        pools
+            .iter()
+            .map(|p| guard.get(p).copied().unwrap_or(self.base_bribe_bps))
+            .max()
+            .unwrap_or(self.base_bribe_bps)
+    }
+
+    /// 竞争性 Revert 反馈：抬高相关池子竞价比例 (+500 bps)
+    pub fn record_outbid(&self, pools: &[Address]) {
+        if !self.enabled || pools.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.pool_bribes.write() {
+            for &p in pools {
+                let entry = guard.entry(p).or_insert(self.base_bribe_bps);
+                *entry = entry.saturating_add(500).min(self.max_bribe_bps);
+            }
+        }
+    }
+
+    /// 盈利成交反馈：温和回调相关池子竞价比例 (-200 bps)
+    pub fn record_win(&self, pools: &[Address]) {
+        if !self.enabled || pools.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.pool_bribes.write() {
+            for &p in pools {
+                let entry = guard.entry(p).or_insert(self.base_bribe_bps);
+                *entry = entry.saturating_sub(200).max(self.min_bribe_bps);
+            }
+        }
+    }
+}
+
+/// 判断 RPC 报错是否源于 HTTP 负载均衡节点落后于 WS 最新区块
+#[inline]
+fn is_block_lag_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_lowercase();
+    lower.contains("header not found")
+        || lower.contains("block not found")
+        || lower.contains("unknown block")
+        || lower.contains("future block")
+        || lower.contains("beyond current head")
+        || lower.contains("missing trie node")
 }
 
 /// 将任意路径（套利闭环或 UniswapX 意图路由）映射为合约 `ArbExecutor.SwapStep[]` 调用参数
@@ -334,21 +516,25 @@ pub fn encode_packed_steps(store: &PoolStore, hops: &[SwapHop]) -> Result<Bytes>
 
 /// 链上套利执行客户端：
 /// - 持久化复用 HTTP Keep-Alive 连接池（消除发单时 TCP/TLS 握手延迟）
-/// - 本地手签 EIP-1559 Raw Tx（零 `eth_chainId` / `eth_feeHistory` 隐式 RPC 往返）
-/// - 支持多 RPC 节点并发广播直达 Sequencer
+/// - 多 EOA 热钱包并发池（独立 Nonce 锁 + 通道隔离，消除队头阻塞）
+/// - 本地手签 EIP-1559 Raw Tx + 多 RPC 节点并发广播直达 Sequencer
+/// - 自适应按池竞价反馈（AdaptiveBidder）与 WS/HTTP 块高对齐预模拟
 pub struct ArbExecutorClient {
     chain_id: u64,
     primary_provider: RootProvider,
     broadcast_providers: Vec<RootProvider>,
     executor_address: Address,
-    signer: PrivateKeySigner,
+    /// 多热钱包并发池（index 0 为主 Operator，1..N 为可选额外 Operator）
+    signers: Vec<SignerSlot>,
     gas_limit: u64,
     max_priority_fee_wei: u128,
-    profit_bribe_bps: u64,
+    bidder: AdaptiveBidder,
     /// 实盘跳过远程 `eth_call` 预模拟直接本地签名并多节点广播（零前置 RTT，依赖合约 `minProfit` 兜底）
     skip_preflight_sim: bool,
-    /// 本地 Nonce 缓存：首次发单时从链上拉取，成功递增，失败自动清空重同步（省去每次发单 1 次 RPC 往返）
-    cached_nonce: Mutex<Option<u64>>,
+    /// 可选实时最新块高引用（来自 WS `newHeads`/Logs，供远程 `eth_call` 判断是否对齐块高）
+    latest_block_number: Option<Arc<AtomicU64>>,
+    /// 可选进程内本地 `revm` 热内存库（同步就绪时以 < 1ms 零网络模拟替代远程 `eth_call`，未就绪自动降级）
+    local_db: Option<Arc<RwLock<HotMemDb>>>,
 }
 
 impl ArbExecutorClient {
@@ -364,7 +550,7 @@ impl ArbExecutorClient {
         profit_bribe_bps: u64,
         skip_preflight_sim: bool,
     ) -> Result<Self> {
-        let signer = PrivateKeySigner::from_str(private_key_hex)
+        let primary_signer = PrivateKeySigner::from_str(private_key_hex)
             .context("failed to parse PRIVATE_KEY for ArbExecutorClient")?;
         let primary_provider = RootProvider::new(build_http_rpc_client(&http_rpc_url)?);
 
@@ -378,22 +564,180 @@ impl ArbExecutorClient {
 
         // 预留 30% Gas 余量避免临界 Out-of-Gas
         let gas_limit = estimated_gas_units.saturating_mul(13) / 10;
+        let signers = vec![SignerSlot {
+            signer: primary_signer,
+            cached_nonce: Mutex::new(None),
+            in_flight: AtomicUsize::new(0),
+        }];
         Ok(Self {
             chain_id,
             primary_provider,
             broadcast_providers,
             executor_address,
-            signer,
+            signers,
             gas_limit,
             max_priority_fee_wei,
-            profit_bribe_bps,
+            bidder: AdaptiveBidder::new(false, profit_bribe_bps, profit_bribe_bps.max(9_000)),
             skip_preflight_sim,
-            cached_nonce: Mutex::new(None),
+            latest_block_number: None,
+            local_db: None,
         })
     }
 
+    /// 注册额外热钱包进入多 EOA 并发池（自动去重，需 Owner 已在合约调用 `setAllowedOperator` 授权）
+    pub fn with_extra_signers(mut self, extra_private_keys: &[String]) -> Result<Self> {
+        for key_hex in extra_private_keys {
+            let trimmed = key_hex.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let signer = PrivateKeySigner::from_str(trimmed)
+                .context("failed to parse EXTRA_PRIVATE_KEYS entry")?;
+            let addr = signer.address();
+            if self.signers.iter().any(|s| s.signer.address() == addr) {
+                continue;
+            }
+            self.signers.push(SignerSlot {
+                signer,
+                cached_nonce: Mutex::new(None),
+                in_flight: AtomicUsize::new(0),
+            });
+        }
+        Ok(self)
+    }
+
+    /// 配置按池自适应竞价控制器（AIMD：被抢跑 +5%，成功成交 -2%）
+    pub fn with_adaptive_bidding(mut self, enabled: bool, max_bribe_bps: u64) -> Self {
+        self.bidder = AdaptiveBidder::new(enabled, self.bidder.base_bribe_bps, max_bribe_bps);
+        self
+    }
+
+    /// 绑定 WS 实时最新块高原子引用，供远程 `eth_call` 预模拟检测 HTTP 节点落后
+    pub fn with_latest_block(mut self, latest_block: Arc<AtomicU64>) -> Self {
+        self.latest_block_number = Some(latest_block);
+        self
+    }
+
+    /// 挂载进程内本地 `revm` 热内存状态库（启用 < 1ms 本地预模拟优先通道）
+    pub fn with_local_db(mut self, db: Arc<RwLock<HotMemDb>>) -> Self {
+        self.local_db = Some(db);
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_local_revm_arb(
+        &self,
+        base_token: Address,
+        packed_steps: Bytes,
+        amount_in: U256,
+        max_block_u64: u64,
+        current_block_hint: Option<u64>,
+        current_base_fee_wei: u128,
+    ) -> Option<Result<(Option<U256>, LocalSimOutcome)>> {
+        let db_arc = self.local_db.as_ref()?;
+        let db = db_arc.read().await;
+        let synced = db.synced_block();
+        if synced == 0 || current_block_hint.is_some_and(|b| synced.saturating_add(1) < b) {
+            return None;
+        }
+        let sim_block = current_block_hint.unwrap_or(synced).max(synced);
+        let env = SimEnv::base_default(sim_block, current_base_fee_wei, BASE_FLOOR_PRIORITY_FEE_WEI);
+        Some(simulate_arb_packed_local(
+            &db,
+            self.executor_address,
+            self.signer_address(),
+            base_token,
+            packed_steps,
+            amount_in,
+            U256::from(1u64),
+            max_block_u64,
+            &env,
+        ))
+    }
+
+    async fn try_local_revm_batch(
+        &self,
+        batch: Vec<IArbExecutor::PackedArbParams>,
+        max_block_u64: u64,
+        min_total_value_wei: U256,
+        current_block_hint: Option<u64>,
+        current_base_fee_wei: u128,
+    ) -> Option<Result<(Option<Vec<U256>>, LocalSimOutcome)>> {
+        let db_arc = self.local_db.as_ref()?;
+        let db = db_arc.read().await;
+        let synced = db.synced_block();
+        if synced == 0 || current_block_hint.is_some_and(|b| synced.saturating_add(1) < b) {
+            return None;
+        }
+        let sim_block = current_block_hint.unwrap_or(synced).max(synced);
+        let env = SimEnv::base_default(sim_block, current_base_fee_wei, BASE_FLOOR_PRIORITY_FEE_WEI);
+        Some(simulate_batch_arb_packed_local(
+            &db,
+            self.executor_address,
+            self.signer_address(),
+            batch,
+            max_block_u64,
+            min_total_value_wei,
+            &env,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_local_revm_intent(
+        &self,
+        reactor: Address,
+        signed: IArbExecutor::SignedOrder,
+        packed_steps: Bytes,
+        max_block_u64: u64,
+        auction_start_block: u64,
+        current_block_hint: Option<u64>,
+        current_base_fee_wei: u128,
+        bid_priority_fee_wei: u128,
+    ) -> Option<Result<(Option<U256>, LocalSimOutcome)>> {
+        let db_arc = self.local_db.as_ref()?;
+        let db = db_arc.read().await;
+        let synced = db.synced_block();
+        if synced == 0 || current_block_hint.is_some_and(|b| synced.saturating_add(1) < b) {
+            return None;
+        }
+        // 目标落块为下一区块（且至少达到 auction_start_block），避免在 startBlock-1 提前提交时因 block.number 偏小误 Revert
+        let sim_block = current_block_hint
+            .unwrap_or(synced)
+            .max(synced)
+            .saturating_add(1)
+            .max(auction_start_block);
+        let env = SimEnv::base_default(sim_block, current_base_fee_wei, bid_priority_fee_wei);
+        Some(simulate_fill_uniswapx_local(
+            &db,
+            self.executor_address,
+            self.signer_address(),
+            reactor,
+            signed,
+            packed_steps,
+            U256::from(1u64),
+            max_block_u64,
+            &env,
+        ))
+    }
+
     pub fn signer_address(&self) -> Address {
-        self.signer.address()
+        self.signers[0].signer.address()
+    }
+
+    pub fn signer_address_at(&self, idx: usize) -> Address {
+        self.signers
+            .get(idx)
+            .unwrap_or(&self.signers[0])
+            .signer
+            .address()
+    }
+
+    pub fn signer_addresses(&self) -> Vec<Address> {
+        self.signers.iter().map(|s| s.signer.address()).collect()
+    }
+
+    pub fn signer_count(&self) -> usize {
+        self.signers.len()
     }
 
     pub fn executor_address(&self) -> Address {
@@ -408,28 +752,107 @@ impl ArbExecutorClient {
         self.broadcast_providers.len()
     }
 
-    pub async fn reset_nonce(&self) {
-        let mut guard = self.cached_nonce.lock().await;
-        *guard = None;
+    pub fn effective_bribe_bps(&self, pools: &[Address]) -> u64 {
+        self.bidder.effective_bribe_bps(pools)
     }
 
-    /// 原子串行化签发并广播：全程持有 `cached_nonce` 互斥锁，
-    /// 彻底杜绝并发 Worker（DEX 套利 + UniswapX 意图单）拿到重复 Nonce 或产生 Nonce 空洞。
+    pub fn record_bid_win(&self, pools: &[Address]) {
+        self.bidder.record_win(pools);
+    }
+
+    pub fn record_bid_outbid(&self, pools: &[Address]) {
+        self.bidder.record_outbid(pools);
+    }
+
+    /// 按发单通道与当前在途交易数选择最优 EOA 槽位，优先避开有在途单的钱包以消除 Nonce 队头阻塞
+    pub fn select_signer_idx(&self, lane: SignerLane) -> usize {
+        let n = self.signers.len();
+        if n <= 1 {
+            return 0;
+        }
+        match lane {
+            SignerLane::Maintenance => 0,
+            SignerLane::Intent => {
+                // 多钱包时优先把 UniswapX 意图单调度到 1..n 隔离通道，不堵塞 0 号 DEX 主通道
+                if let Some(idle) = (1..n)
+                    .find(|&i| self.signers[i].in_flight.load(Ordering::Acquire) == 0)
+                {
+                    return idle;
+                }
+                if self.signers[0].in_flight.load(Ordering::Acquire) == 0 {
+                    return 0;
+                }
+                (1..n)
+                    .chain(std::iter::once(0))
+                    .min_by_key(|&i| self.signers[i].in_flight.load(Ordering::Acquire))
+                    .unwrap_or(1)
+            }
+            SignerLane::DexArb => {
+                if let Some(idle) = (0..n)
+                    .find(|&i| self.signers[i].in_flight.load(Ordering::Acquire) == 0)
+                {
+                    return idle;
+                }
+                (0..n)
+                    .min_by_key(|&i| self.signers[i].in_flight.load(Ordering::Acquire))
+                    .unwrap_or(0)
+            }
+        }
+    }
+
+    /// 标记指定 EOA 槽位的一笔在途交易已终态（确认/Revert/Cancel），释放并发负载计数
+    pub fn mark_signer_tx_settled(&self, signer_idx: usize) {
+        if let Some(slot) = self.signers.get(signer_idx) {
+            let _ = slot
+                .in_flight
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                    Some(cur.saturating_sub(1))
+                });
+        }
+    }
+
+    pub async fn reset_nonce(&self, signer_idx: usize) {
+        if let Some(slot) = self.signers.get(signer_idx) {
+            let mut guard = slot.cached_nonce.lock().await;
+            *guard = None;
+        }
+    }
+
+    /// 判断是否应将远程 `eth_call` 锚定到 `event_block`（仅当 `event_block` 是最新块时锚定，
+    /// 以便立即暴露 HTTP 节点落后；若 WS 已推进到更新块则直接用 `latest` 防止在过期状态上误判盈利）
+    fn should_pin_event_block(&self, event_block: Option<u64>) -> Option<u64> {
+        let bn = event_block?;
+        if bn == 0 {
+            return None;
+        }
+        if let Some(ref latest_atomic) = self.latest_block_number {
+            let latest = latest_atomic.load(Ordering::Relaxed);
+            if latest > bn {
+                return None;
+            }
+        }
+        Some(bn)
+    }
+
+    /// 原子串行化签发并广播：仅锁定被选中 EOA 槽位的 `cached_nonce`，多 EOA 之间完全并行无阻塞。
     async fn sign_and_broadcast_serialized(
         &self,
+        lane: SignerLane,
         to: Address,
         calldata: Bytes,
         gas_limit: u64,
         max_priority_fee_per_gas: u128,
         max_fee_per_gas: u128,
-    ) -> Result<(B256, u64)> {
-        let mut guard = self.cached_nonce.lock().await;
+    ) -> Result<(B256, u64, usize)> {
+        let signer_idx = self.select_signer_idx(lane);
+        let slot = &self.signers[signer_idx];
+        let mut guard = slot.cached_nonce.lock().await;
         let nonce = match *guard {
             Some(n) => n,
             None => {
                 let fresh = self
                     .primary_provider
-                    .get_transaction_count(self.signer.address())
+                    .get_transaction_count(slot.signer.address())
                     .pending()
                     .await
                     .context("failed to fetch pending signer nonce")?;
@@ -438,7 +861,8 @@ impl ArbExecutorClient {
             }
         };
 
-        let (_local_hash, raw_tx) = self.sign_eip1559_raw_tx(
+        let (_local_hash, raw_tx) = self.sign_eip1559_raw_tx_with(
+            &slot.signer,
             to,
             calldata,
             nonce,
@@ -450,7 +874,8 @@ impl ArbExecutorClient {
         match self.broadcast_raw_tx(&raw_tx).await {
             Ok(tx_hash) => {
                 *guard = Some(nonce.saturating_add(1));
-                Ok((tx_hash, nonce))
+                slot.in_flight.fetch_add(1, Ordering::SeqCst);
+                Ok((tx_hash, nonce, signer_idx))
             }
             Err(e) => {
                 *guard = None;
@@ -459,9 +884,33 @@ impl ArbExecutorClient {
         }
     }
 
-    /// 本地离线签名 EIP-1559 交易（零额外 RPC 往返）
+    /// 本地离线签名 EIP-1559 交易（主热钱包快捷入口）
+    #[cfg_attr(not(test), allow(dead_code))]
     fn sign_eip1559_raw_tx(
         &self,
+        to: Address,
+        calldata: Bytes,
+        nonce: u64,
+        gas_limit: u64,
+        max_priority_fee_per_gas: u128,
+        max_fee_per_gas: u128,
+    ) -> Result<(B256, Vec<u8>)> {
+        self.sign_eip1559_raw_tx_with(
+            &self.signers[0].signer,
+            to,
+            calldata,
+            nonce,
+            gas_limit,
+            max_priority_fee_per_gas,
+            max_fee_per_gas,
+        )
+    }
+
+    /// 使用指定 EOA 本地离线签名 EIP-1559 交易（零额外 RPC 往返）
+    #[allow(clippy::too_many_arguments)]
+    fn sign_eip1559_raw_tx_with(
+        &self,
+        signer: &PrivateKeySigner,
         to: Address,
         calldata: Bytes,
         nonce: u64,
@@ -481,8 +930,7 @@ impl ArbExecutorClient {
             access_list: Default::default(),
         };
         let sig_hash = tx.signature_hash();
-        let sig = self
-            .signer
+        let sig = signer
             .sign_hash_sync(&sig_hash)
             .context("failed to sign EIP-1559 tx hash")?;
         let signed = tx.into_signed(sig);
@@ -545,24 +993,27 @@ impl ArbExecutorClient {
         ))
     }
 
-    /// 卡单自救：持 Nonce 互斥锁串行化发单，按 op-geth 规则同时上浮 `priorityFee` 与 `maxFeePerGas` >=20%，
+    /// 卡单自救：仅锁定指定 EOA 槽位的 Nonce 互斥锁，按 op-geth 规则同时上浮 `priorityFee` 与 `maxFeePerGas` >=20%，
     /// 发送 0 ETH 自转交易释放阻塞队列，并返回 `(cancel_tx_hash, priority_fee, max_fee)` 供追踪实际 Gas 成本。
     pub async fn cancel_stuck_nonce(
         &self,
+        signer_idx: usize,
         nonce: u64,
         old_priority_fee_wei: u128,
         old_max_fee_per_gas: u128,
         current_base_fee_wei: u128,
     ) -> Result<(B256, u128, u128)> {
-        let _nonce_guard = self.cached_nonce.lock().await;
+        let slot = self.signers.get(signer_idx).unwrap_or(&self.signers[0]);
+        let _nonce_guard = slot.cached_nonce.lock().await;
         let (priority_fee, max_fee) = compute_cancel_replacement_fees(
             old_priority_fee_wei,
             old_max_fee_per_gas,
             current_base_fee_wei,
             self.max_priority_fee_wei,
         );
-        let (expected_hash, raw_tx) = self.sign_eip1559_raw_tx(
-            self.signer.address(),
+        let (expected_hash, raw_tx) = self.sign_eip1559_raw_tx_with(
+            &slot.signer,
+            slot.signer.address(),
             Bytes::new(),
             nonce,
             21_000,
@@ -573,6 +1024,8 @@ impl ArbExecutorClient {
         warn!(
             tx = %tx_hash,
             expected = %expected_hash,
+            signer_idx,
+            signer = %slot.signer.address(),
             nonce,
             priority_fee_wei = priority_fee,
             max_fee_wei = max_fee,
@@ -581,84 +1034,125 @@ impl ArbExecutorClient {
         Ok((tx_hash, priority_fee, max_fee))
     }
 
-    /// 核心发单入口：先用持久化连接执行免费 `eth_call` 预模拟；实盘时本地手签 Raw Tx 并并发广播
-    ///
-    /// - `current_block_hint`: 若提供当前块高 `B`，自动设置合约级过期保护 `maxBlockNumber = B + 2`，防止延迟上链踩坑。
-    /// - `current_base_fee_wei`: 来自 `newHeads` 的实时 `baseFeePerGas`，用于零往返计算 `max_fee_per_gas`。
-    /// - `l1_data_fee_wei`: 来自 Base `GasPriceOracle` 的实时 L1 数据费。
-    #[allow(clippy::too_many_arguments)]
-    pub async fn simulate_and_execute(
+    /// 块高对齐的单路径远程 `eth_call` 预模拟：
+    /// 若 `event_block` 仍为 WS 最新块，先锁定 `BlockId::number(bn)` 立刻暴露 HTTP 节点落后（`block not found`），
+    /// 遇落后仅短暂停顿 25ms 后回退 `latest` 重试一次，杜绝在巨鲸砸盘前的旧块 `B-1` 上误判 Revert 漏单。
+    async fn preflight_single_eth_call_aligned(
         &self,
-        store: &PoolStore,
-        opp: &ArbOpportunity,
-        min_profit_wei: U256,
-        shadow_mode: bool,
-        current_block_hint: Option<u64>,
-        current_base_fee_wei: u128,
-        l1_data_fee_wei: u128,
-    ) -> Result<ExecutionOutcome> {
-        if opp.hops.len() < 2 {
-            bail!("arbitrage path must have at least 2 hops");
-        }
-        let packed_steps = encode_packed_steps(store, &opp.hops)?;
-
-        let max_block_u64 = current_block_hint.map(|b| b.saturating_add(2)).unwrap_or(0);
-        let path_gas_limit = estimate_arb_gas_units(&opp.hops)
-            .saturating_mul(13)
-            .saturating_div(10)
-            .max(self.gas_limit);
-
-        // 1. 获取折算为 WETH wei 的毛利润与本位币毛利润（用于扣除全口径 Gas + 动态竞价后的盈亏平衡校验）
-        let (gross_profit_token, gross_profit_eth) = if !shadow_mode && self.skip_preflight_sim {
-            // 盲发模式：按本地估算毛利的 85% 保守折算
-            let tok = opp
-                .gross_profit_token
-                .saturating_mul(U256::from(85u64))
-                / U256::from(100u64);
-            let eth = opp
-                .gross_profit_wei
-                .saturating_mul(U256::from(85u64))
-                / U256::from(100u64);
-            (tok, eth)
-        } else {
-            let contract = IArbExecutor::new(self.executor_address, &self.primary_provider);
-            // 预模拟先以 1 wei 探明链上真实毛利，再据此精确计算动态 priorityFee 与含全口径 Gas 的链上 minProfit
-            let call_builder = contract
+        base_token: Address,
+        packed_steps: Bytes,
+        amount_in: U256,
+        max_block_u64: u64,
+        event_block: Option<u64>,
+    ) -> Result<U256, String> {
+        let contract = IArbExecutor::new(self.executor_address, &self.primary_provider);
+        let caller = self.signer_address();
+        if let Some(pin_bn) = self.should_pin_event_block(event_block) {
+            let res = contract
                 .executeArbPacked(
-                    opp.base_token,
+                    base_token,
                     packed_steps.clone(),
-                    opp.amount_in,
+                    amount_in,
                     U256::from(1u64),
                     max_block_u64,
                 )
-                .from(self.signer.address());
-
-            let simulated_profit_token = match call_builder.call().await {
-                Ok(profit) => profit,
-                Err(e) => {
-                    warn!(error = %e, "eth_call pre-flight simulation reverted; aborted with 0 gas spent");
-                    return Ok(ExecutionOutcome::SimulationReverted(e.to_string()));
+                .from(caller)
+                .block(BlockId::number(pin_bn))
+                .call()
+                .await;
+            match res {
+                Ok(profit) => return Ok(profit),
+                Err(e) if is_block_lag_error(&e.to_string()) => {
+                    debug!(
+                        pin_block = pin_bn,
+                        error = %e,
+                        "HTTP RPC lagged behind WS block during single eth_call; retrying latest after 25ms"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-            };
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        contract
+            .executeArbPacked(
+                base_token,
+                packed_steps,
+                amount_in,
+                U256::from(1u64),
+                max_block_u64,
+            )
+            .from(caller)
+            .call()
+            .await
+            .map_err(|e| e.to_string())
+    }
 
-            let eth = if opp.base_token == WETH {
-                simulated_profit_token
-            } else {
-                estimate_value_in_weth(store, opp.base_token, simulated_profit_token)
-            };
-            (simulated_profit_token, eth)
-        };
+    /// 块高对齐的批量远程 `eth_call` 预模拟
+    async fn preflight_batch_eth_call_aligned(
+        &self,
+        probe_params: Vec<IArbExecutor::PackedArbParams>,
+        max_block_u64: u64,
+        event_block: Option<u64>,
+    ) -> Result<Vec<U256>, String> {
+        let contract = IArbExecutor::new(self.executor_address, &self.primary_provider);
+        let caller = self.signer_address();
+        if let Some(pin_bn) = self.should_pin_event_block(event_block) {
+            let res = contract
+                .executeBatchArbPacked(probe_params.clone(), max_block_u64, U256::ZERO)
+                .from(caller)
+                .block(BlockId::number(pin_bn))
+                .call()
+                .await;
+            match res {
+                Ok(profits) => return Ok(profits),
+                Err(e) if is_block_lag_error(&e.to_string()) => {
+                    debug!(
+                        pin_block = pin_bn,
+                        error = %e,
+                        "HTTP RPC lagged behind WS block during batch eth_call; retrying latest after 25ms"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        contract
+            .executeBatchArbPacked(probe_params, max_block_u64, U256::ZERO)
+            .from(caller)
+            .call()
+            .await
+            .map_err(|e| e.to_string())
+    }
 
-        // 2. 严格全口径盈亏平衡校验：扣除 L2 baseFee + 动态 priorityFee + L1 Data Fee 后仍须 >= min_profit_wei
+    /// 单路径定价、链上 `minProfit` 封底与广播复用内核（供 `simulate_and_execute` 与 Batch 缩容至 1 条时零 RTT 直发复用）
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_and_execute_single(
+        &self,
+        opp: &ArbOpportunity,
+        packed_steps: Bytes,
+        gross_profit_token: U256,
+        gross_profit_eth: U256,
+        expected_gas_used: u64,
+        tx_gas_limit: u64,
+        min_profit_wei: U256,
+        shadow_mode: bool,
+        max_block_u64: u64,
+        current_base_fee_wei: u128,
+        l1_data_fee_wei: u128,
+    ) -> Result<ExecutionOutcome> {
+        let route_pools: Vec<Address> = opp.hops.iter().map(|h| h.pool_address).collect();
+        let effective_bribe_bps = self.bidder.effective_bribe_bps(&route_pools);
+
+        // 严格全口径盈亏平衡校验（使用 expected_gas_used 而非含冗余的 tx_gas_limit，避免 PGA 系统性少出价）
         let Some((dynamic_priority_fee, net_profit_after_all_gas)) =
             compute_profitable_priority_fee(
                 gross_profit_eth,
                 current_base_fee_wei,
                 l1_data_fee_wei,
-                path_gas_limit,
+                expected_gas_used,
                 BASE_FLOOR_PRIORITY_FEE_WEI,
                 self.max_priority_fee_wei,
-                self.profit_bribe_bps,
+                effective_bribe_bps,
                 min_profit_wei,
             )
         else {
@@ -668,9 +1162,9 @@ impl ArbExecutorClient {
             )));
         };
 
-        // 3. 将本次实际竞价的全口径 Gas 成本写入链上 minProfit 底线，彻底杜绝“状态成功但倒贴 PriorityFee 净亏钱”
+        // 将本次实际竞价的全口径 Gas 成本写入链上 minProfit 底线，彻底杜绝“状态成功但倒贴 PriorityFee 净亏钱”
         let total_gas_cost_wei = U256::from(current_base_fee_wei.saturating_add(dynamic_priority_fee))
-            .saturating_mul(U256::from(path_gas_limit))
+            .saturating_mul(U256::from(expected_gas_used))
             .saturating_add(U256::from(l1_data_fee_wei));
         let Some(onchain_min_profit) = compute_onchain_min_profit_token(
             opp.base_token,
@@ -691,8 +1185,10 @@ impl ArbExecutorClient {
                 gross_profit_eth = %format_eth(gross_profit_eth),
                 net_after_all_gas = %format_eth(net_profit_after_all_gas),
                 onchain_min_profit_raw = %onchain_min_profit,
+                bribe_bps = effective_bribe_bps,
                 dynamic_priority_fee_wei = dynamic_priority_fee,
-                gas_limit = path_gas_limit,
+                expected_gas_used,
+                tx_gas_limit,
                 max_block = max_block_u64,
                 "[SHADOW] eth_call executeArbPacked simulation PASSED (tx not broadcast)"
             );
@@ -701,7 +1197,7 @@ impl ArbExecutorClient {
             });
         }
 
-        // 4. 实盘：原子串行化获取 Nonce + 本地手签 Raw EIP-1559 Tx + 多节点并发广播
+        // 实盘：按多 EOA 通道选槽获取 Nonce + 本地手签 Raw EIP-1559 Tx + 多节点并发广播
         let max_fee_per_gas = compute_max_fee_per_gas(current_base_fee_wei, dynamic_priority_fee);
         let calldata = Bytes::from(
             IArbExecutor::executeArbPackedCall {
@@ -722,7 +1218,9 @@ impl ArbExecutorClient {
             onchain_min_profit_raw = %onchain_min_profit,
             amount_in_raw = %opp.amount_in,
             calldata_bytes = calldata.len(),
-            gas_limit = path_gas_limit,
+            expected_gas_used,
+            tx_gas_limit,
+            bribe_bps = effective_bribe_bps,
             priority_fee_wei = dynamic_priority_fee,
             max_fee_wei = max_fee_per_gas,
             max_block = max_block_u64,
@@ -730,27 +1228,158 @@ impl ArbExecutorClient {
             "Broadcasting raw packed Flash Swap arbitrage tx..."
         );
 
-        let (tx_hash, nonce) = self
+        let (tx_hash, nonce, signer_idx) = self
             .sign_and_broadcast_serialized(
+                SignerLane::DexArb,
                 self.executor_address,
                 calldata,
-                path_gas_limit,
+                tx_gas_limit,
                 dynamic_priority_fee,
                 max_fee_per_gas,
             )
             .await
             .context("failed to broadcast executeArbPacked raw tx")?;
 
-        info!(tx = %tx_hash, nonce, "Arbitrage raw transaction broadcast successfully");
+        info!(
+            tx = %tx_hash,
+            signer_idx,
+            nonce,
+            "Arbitrage raw transaction broadcast successfully"
+        );
 
         Ok(ExecutionOutcome::Executed {
             tx_hash,
             nonce,
+            signer_idx,
             max_block_number: max_block_u64,
             priority_fee_wei: dynamic_priority_fee,
             max_fee_per_gas,
             simulated_profit_wei: net_profit_after_all_gas,
         })
+    }
+
+    /// 核心发单入口：先用持久化连接执行块高对齐的免费 `eth_call` 预模拟；实盘时本地手签 Raw Tx 并并发广播
+    ///
+    /// - `current_block_hint`: 若提供当前块高 `B`，自动设置合约级过期保护 `maxBlockNumber = B + 6`（Base 200ms 出块下约 1.2s），防止网络抖动误触发 Expired 或延迟踩坑。
+    /// - `current_base_fee_wei`: 来自 `newHeads` 的实时 `baseFeePerGas`，用于零往返计算 `max_fee_per_gas`。
+    /// - `l1_data_fee_wei`: 来自 Base `GasPriceOracle` 的实时 L1 数据费。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn simulate_and_execute(
+        &self,
+        store: &PoolStore,
+        opp: &ArbOpportunity,
+        min_profit_wei: U256,
+        shadow_mode: bool,
+        current_block_hint: Option<u64>,
+        current_base_fee_wei: u128,
+        l1_data_fee_wei: u128,
+    ) -> Result<ExecutionOutcome> {
+        if opp.hops.len() < 2 {
+            bail!("arbitrage path must have at least 2 hops");
+        }
+        let packed_steps = encode_packed_steps(store, &opp.hops)?;
+
+        let max_block_u64 = current_block_hint.map(|b| b.saturating_add(6)).unwrap_or(0);
+        // 严格解耦预期实际消耗（用于 priorityFee 竞价分母与盈亏平衡）与交易上限（防 OOG 缓冲）
+        let mut expected_gas_used = estimate_arb_gas_units(&opp.hops);
+        let mut tx_gas_limit = apply_gas_limit_buffer(expected_gas_used, 130, self.gas_limit);
+
+        // 1. 获取折算为 WETH wei 的毛利润与本位币毛利润（优先 < 1ms 本地 revm 模拟，未启用或未同步时无缝降级块高对齐远程 eth_call）
+        let (gross_profit_token, gross_profit_eth) = if !shadow_mode && self.skip_preflight_sim {
+            // 盲发模式：按本地估算毛利的 85% 保守折算
+            let tok = opp
+                .gross_profit_token
+                .saturating_mul(U256::from(85u64))
+                / U256::from(100u64);
+            let eth = opp
+                .gross_profit_wei
+                .saturating_mul(U256::from(85u64))
+                / U256::from(100u64);
+            (tok, eth)
+        } else if let Some(Ok((local_profit_opt, sim_out))) = self
+            .try_local_revm_arb(
+                opp.base_token,
+                packed_steps.clone(),
+                opp.amount_in,
+                max_block_u64,
+                current_block_hint,
+                current_base_fee_wei,
+            )
+            .await
+        {
+            match local_profit_opt {
+                Some(simulated_profit_token) => {
+                    expected_gas_used = sim_out.gas_used.max(80_000);
+                    tx_gas_limit = apply_gas_limit_buffer(expected_gas_used, 120, 150_000);
+                    debug!(
+                        sim_us = sim_out.elapsed_us,
+                        gas_used = sim_out.gas_used,
+                        tx_gas_limit,
+                        profit_raw = %simulated_profit_token,
+                        "[LOCAL REVM] executeArbPacked pre-flight simulation PASSED"
+                    );
+                    let eth = if opp.base_token == WETH {
+                        simulated_profit_token
+                    } else {
+                        estimate_value_in_weth(store, opp.base_token, simulated_profit_token)
+                    };
+                    (simulated_profit_token, eth)
+                }
+                None => {
+                    let reason = sim_out
+                        .revert_reason
+                        .unwrap_or_else(|| "local_revm_reverted".to_string());
+                    debug!(
+                        sim_us = sim_out.elapsed_us,
+                        reason = %reason,
+                        "[LOCAL REVM] executeArbPacked reverted; aborted with 0 gas & 0 RPC RTT"
+                    );
+                    return Ok(ExecutionOutcome::SimulationReverted(format!(
+                        "local_revm({}us): {}",
+                        sim_out.elapsed_us, reason
+                    )));
+                }
+            }
+        } else {
+            let simulated_profit_token = match self
+                .preflight_single_eth_call_aligned(
+                    opp.base_token,
+                    packed_steps.clone(),
+                    opp.amount_in,
+                    max_block_u64,
+                    current_block_hint,
+                )
+                .await
+            {
+                Ok(profit) => profit,
+                Err(e) => {
+                    warn!(error = %e, "eth_call pre-flight simulation reverted; aborted with 0 gas spent");
+                    return Ok(ExecutionOutcome::SimulationReverted(e));
+                }
+            };
+
+            let eth = if opp.base_token == WETH {
+                simulated_profit_token
+            } else {
+                estimate_value_in_weth(store, opp.base_token, simulated_profit_token)
+            };
+            (simulated_profit_token, eth)
+        };
+
+        self.finalize_and_execute_single(
+            opp,
+            packed_steps,
+            gross_profit_token,
+            gross_profit_eth,
+            expected_gas_used,
+            tx_gas_limit,
+            min_profit_wei,
+            shadow_mode,
+            max_block_u64,
+            current_base_fee_wei,
+            l1_data_fee_wei,
+        )
+        .await
     }
 
     /// 原子合批执行多条不冲突套利闭环（调用紧凑编码 `executeBatchArbPacked`，合约内含 `try/catch` 失败隔离）
@@ -782,12 +1411,11 @@ impl ArbExecutorClient {
                 .await;
         }
 
-        let max_block_u64 = current_block_hint.map(|b| b.saturating_add(2)).unwrap_or(0);
+        let max_block_u64 = current_block_hint.map(|b| b.saturating_add(6)).unwrap_or(0);
 
         let mut probe_params = Vec::with_capacity(opps.len());
         let mut packed_steps_vec = Vec::with_capacity(opps.len());
         let mut item_marginal_gas = Vec::with_capacity(opps.len());
-        let mut total_est_gas: u64 = 25_000;
 
         for opp in opps {
             if opp.hops.len() < 2 {
@@ -795,7 +1423,6 @@ impl ArbExecutorClient {
             }
             let packed_steps = encode_packed_steps(store, &opp.hops)?;
             let marginal = estimate_arb_gas_units(&opp.hops).saturating_sub(21_000);
-            total_est_gas = total_est_gas.saturating_add(marginal);
             item_marginal_gas.push(marginal);
             packed_steps_vec.push(packed_steps.clone());
             probe_params.push(IArbExecutor::PackedArbParams {
@@ -803,13 +1430,13 @@ impl ArbExecutorClient {
                 packedSteps: packed_steps,
                 amountIn: opp.amount_in,
                 minProfit: U256::from(1u64),
+                ethRateWad: U256::ZERO,
             });
         }
 
-        // 1. 预模拟（或盲发 85% 保守折算）获取每条子项的真实毛利，自动剔除模拟已失效的子项
-        let mut active_indices: Vec<usize> = Vec::with_capacity(opps.len());
-        let mut item_gross_tokens: Vec<U256> = Vec::with_capacity(opps.len());
-        let mut item_gross_eths: Vec<U256> = Vec::with_capacity(opps.len());
+        // 1. 预模拟（优先本地 < 1ms revm，或盲发 85% 折算，最后降级远程 eth_call），自动剔除已失效子项
+        let mut active: Vec<(usize, U256, U256)> = Vec::with_capacity(opps.len());
+        let mut exact_batch_gas_used: Option<u64> = None;
 
         if !shadow_mode && self.skip_preflight_sim {
             for (i, opp) in opps.iter().enumerate() {
@@ -822,17 +1449,53 @@ impl ArbExecutorClient {
                     .saturating_mul(U256::from(85u64))
                     / U256::from(100u64);
                 if !tok.is_zero() && !eth.is_zero() {
-                    active_indices.push(i);
-                    item_gross_tokens.push(tok);
-                    item_gross_eths.push(eth);
+                    active.push((i, tok, eth));
+                }
+            }
+        } else if let Some(Ok((local_profits_opt, sim_out))) = self
+            .try_local_revm_batch(
+                probe_params.clone(),
+                max_block_u64,
+                U256::ZERO,
+                current_block_hint,
+                current_base_fee_wei,
+            )
+            .await
+        {
+            match local_profits_opt {
+                Some(profits) => {
+                    exact_batch_gas_used = Some(sim_out.gas_used);
+                    debug!(
+                        batch_len = opps.len(),
+                        sim_us = sim_out.elapsed_us,
+                        gas_used = sim_out.gas_used,
+                        "[LOCAL REVM] executeBatchArbPacked pre-flight simulation PASSED"
+                    );
+                    for (i, (opp, p_token)) in opps.iter().zip(profits.iter()).enumerate() {
+                        if p_token.is_zero() {
+                            continue;
+                        }
+                        let p_eth = if opp.base_token == WETH {
+                            *p_token
+                        } else {
+                            estimate_value_in_weth(store, opp.base_token, *p_token)
+                        };
+                        if !p_eth.is_zero() {
+                            active.push((i, *p_token, p_eth));
+                        }
+                    }
+                }
+                None => {
+                    return Ok(ExecutionOutcome::SimulationReverted(format!(
+                        "local_revm_batch({}us): {}",
+                        sim_out.elapsed_us,
+                        sim_out.revert_reason.unwrap_or_default()
+                    )));
                 }
             }
         } else {
-            let contract = IArbExecutor::new(self.executor_address, &self.primary_provider);
-            let profits = match contract
-                .executeBatchArbPacked(probe_params, max_block_u64)
-                .from(self.signer.address())
-                .call()
+            let profits = match self
+                .preflight_batch_eth_call_aligned(probe_params, max_block_u64, current_block_hint)
                 .await
             {
                 Ok(p) => p,
@@ -842,7 +1505,7 @@ impl ArbExecutorClient {
                         error = %e,
                         "eth_call executeBatchArbPacked simulation reverted; aborted with 0 gas spent"
                     );
-                    return Ok(ExecutionOutcome::SimulationReverted(e.to_string()));
+                    return Ok(ExecutionOutcome::SimulationReverted(e));
                 }
             };
 
@@ -856,109 +1519,163 @@ impl ArbExecutorClient {
                     estimate_value_in_weth(store, opp.base_token, *p_token)
                 };
                 if !p_eth.is_zero() {
-                    active_indices.push(i);
-                    item_gross_tokens.push(*p_token);
-                    item_gross_eths.push(p_eth);
+                    active.push((i, *p_token, p_eth));
                 }
             }
         }
 
-        if active_indices.is_empty() {
-            return Ok(ExecutionOutcome::SimulationReverted(
-                "all batch items yielded 0 profit in simulation".to_string(),
-            ));
-        }
+        let initial_active_len = active.len();
 
-        // 若预模拟后仅剩 1 条有效机会，自动降级为更省 Gas 的单路径执行
-        if active_indices.len() == 1 {
-            return self
-                .simulate_and_execute(
-                    store,
-                    &opps[active_indices[0]],
-                    min_profit_wei,
-                    shadow_mode,
-                    current_block_hint,
-                    current_base_fee_wei,
-                    l1_data_fee_wei,
-                )
-                .await;
-        }
+        // 2. 解耦 expected_gas_used 与 tx_gas_limit，并自动剔除在当前动态竞价下连自身边际 Gas 都覆盖不了的弱子项
+        let (
+            surviving_expected_gas,
+            batch_tx_gas_limit,
+            gross_profit_eth,
+            dynamic_priority_fee,
+            net_profit_after_all_gas,
+            min_total_value_wei,
+            batch_params,
+        ) = loop {
+            if active.is_empty() {
+                return Ok(ExecutionOutcome::SimulationReverted(
+                    "all batch items yielded 0 profit or failed marginal gas check".to_string(),
+                ));
+            }
+            // 若仅剩 1 条有效机会，直接复用刚刚预模拟出的利润零 RTT 降级为单路径执行（省去第 2 次远程 eth_call）
+            if active.len() == 1 {
+                let (idx, g_tok, g_eth) = active[0];
+                let opp = &opps[idx];
+                let single_expected_gas = estimate_arb_gas_units(&opp.hops);
+                let single_tx_gas_limit =
+                    apply_gas_limit_buffer(single_expected_gas, 130, self.gas_limit);
+                return self
+                    .finalize_and_execute_single(
+                        opp,
+                        packed_steps_vec[idx].clone(),
+                        g_tok,
+                        g_eth,
+                        single_expected_gas,
+                        single_tx_gas_limit,
+                        min_profit_wei,
+                        shadow_mode,
+                        max_block_u64,
+                        current_base_fee_wei,
+                        l1_data_fee_wei,
+                    )
+                    .await;
+            }
 
-        let surviving_est_gas: u64 = 25_000u64.saturating_add(
-            active_indices
+            let static_expected_gas: u64 = 25_000u64.saturating_add(
+                active
+                    .iter()
+                    .map(|&(idx, _, _)| item_marginal_gas[idx])
+                    .sum::<u64>(),
+            );
+            let use_exact_sim = exact_batch_gas_used.is_some() && active.len() == initial_active_len;
+            let expected_gas = if use_exact_sim {
+                exact_batch_gas_used.unwrap_or(static_expected_gas).max(100_000)
+            } else {
+                static_expected_gas
+            };
+            let tx_gas_limit = if use_exact_sim {
+                apply_gas_limit_buffer(expected_gas, 120, 160_000)
+            } else {
+                apply_gas_limit_buffer(expected_gas, 130, 160_000)
+            };
+
+            let batch_l1_fee = l1_data_fee_wei
+                .saturating_mul((active.len() as u128).saturating_add(1))
+                .saturating_div(2);
+            let gross_eth = active
                 .iter()
-                .map(|&idx| item_marginal_gas[idx])
-                .sum::<u64>(),
-        );
-        let batch_gas_limit = surviving_est_gas.saturating_mul(13).saturating_div(10);
-        let batch_l1_fee = l1_data_fee_wei
-            .saturating_mul((active_indices.len() as u128).saturating_add(1))
-            .saturating_div(2);
-        let gross_profit_eth = item_gross_eths
-            .iter()
-            .fold(U256::ZERO, |acc, &v| acc.saturating_add(v));
+                .fold(U256::ZERO, |acc, &(_, _, v)| acc.saturating_add(v));
+            let batch_pools: Vec<Address> = active
+                .iter()
+                .flat_map(|&(idx, _, _)| opps[idx].hops.iter().map(|h| h.pool_address))
+                .collect();
+            let effective_bribe_bps = self.bidder.effective_bribe_bps(&batch_pools);
 
-        let Some((dynamic_priority_fee, net_profit_after_all_gas)) =
-            compute_profitable_priority_fee(
-                gross_profit_eth,
+            let Some((dyn_pf, net_after_gas)) = compute_profitable_priority_fee(
+                gross_eth,
                 current_base_fee_wei,
                 batch_l1_fee,
-                batch_gas_limit,
+                expected_gas,
                 BASE_FLOOR_PRIORITY_FEE_WEI,
                 self.max_priority_fee_wei,
-                self.profit_bribe_bps,
+                effective_bribe_bps,
                 min_profit_wei,
-            )
-        else {
-            return Ok(ExecutionOutcome::SimulationReverted(format!(
-                "batch gross ETH profit {} cannot cover L2+priority+L1 gas + min_profit {}",
-                gross_profit_eth, min_profit_wei
-            )));
-        };
-
-        // 2. 为每条子项计算包含其分摊全口径 Gas 的链上 minProfit 底线（防止单条在 try/catch 下倒贴 Gas 成交）
-        let total_batch_gas_wei =
-            U256::from(current_base_fee_wei.saturating_add(dynamic_priority_fee))
-                .saturating_mul(U256::from(batch_gas_limit))
-                .saturating_add(U256::from(batch_l1_fee));
-        let total_required_eth = total_batch_gas_wei.saturating_add(min_profit_wei);
-
-        let mut batch_params = Vec::with_capacity(active_indices.len());
-        for (pos, &idx) in active_indices.iter().enumerate() {
-            let opp = &opps[idx];
-            let g_tok = item_gross_tokens[pos];
-            let g_eth = item_gross_eths[pos];
-            let share_req_eth =
-                mul_div_rounding_up(total_required_eth, g_eth, gross_profit_eth)
-                    .unwrap_or(g_eth)
-                    .min(g_eth);
-            let Some(item_min_profit_tok) = compute_onchain_min_profit_token(
-                opp.base_token,
-                g_tok,
-                g_eth,
-                share_req_eth,
-                U256::ZERO,
             ) else {
                 return Ok(ExecutionOutcome::SimulationReverted(format!(
-                    "failed to derive gas-covered batch minProfit for item {}",
-                    idx
+                    "batch gross ETH profit {} cannot cover L2+priority+L1 gas + min_profit {}",
+                    gross_eth, min_profit_wei
                 )));
             };
-            batch_params.push(IArbExecutor::PackedArbParams {
-                baseToken: opp.base_token,
-                packedSteps: packed_steps_vec[idx].clone(),
-                amountIn: opp.amount_in,
-                minProfit: item_min_profit_tok,
+
+            let gas_price_per_unit = U256::from(current_base_fee_wei.saturating_add(dyn_pf));
+            let prev_len = active.len();
+            active.retain(|&(idx, _, g_eth)| {
+                let marginal_gas_eth =
+                    gas_price_per_unit.saturating_mul(U256::from(item_marginal_gas[idx]));
+                g_eth > marginal_gas_eth
             });
-        }
+            if active.len() < prev_len {
+                continue;
+            }
+
+            // 批级总 ETH 价值底线 = 整笔交易全口径 Gas + min_profit_wei；
+            // 即使 try/catch 隔离了部分被抢跑子项，剩余成交总价值若覆盖不了整笔 Gas 也会整体 Revert，彻底杜绝净亏成交。
+            let total_batch_gas_wei = gas_price_per_unit
+                .saturating_mul(U256::from(expected_gas))
+                .saturating_add(U256::from(batch_l1_fee));
+            let batch_min_total_wei = total_batch_gas_wei.saturating_add(min_profit_wei);
+
+            let mut params = Vec::with_capacity(active.len());
+            for &(idx, g_tok, g_eth) in &active {
+                let opp = &opps[idx];
+                let marginal_gas_eth =
+                    gas_price_per_unit.saturating_mul(U256::from(item_marginal_gas[idx]));
+                let Some(item_min_profit_tok) = compute_onchain_min_profit_token(
+                    opp.base_token,
+                    g_tok,
+                    g_eth,
+                    marginal_gas_eth,
+                    U256::ZERO,
+                ) else {
+                    return Ok(ExecutionOutcome::SimulationReverted(format!(
+                        "failed to derive marginal-gas minProfit for batch item {}",
+                        idx
+                    )));
+                };
+                let eth_rate_wad = compute_eth_rate_wad(opp.base_token, g_tok, g_eth);
+                params.push(IArbExecutor::PackedArbParams {
+                    baseToken: opp.base_token,
+                    packedSteps: packed_steps_vec[idx].clone(),
+                    amountIn: opp.amount_in,
+                    minProfit: item_min_profit_tok,
+                    ethRateWad: eth_rate_wad,
+                });
+            }
+
+            break (
+                expected_gas,
+                tx_gas_limit,
+                gross_eth,
+                dyn_pf,
+                net_after_gas,
+                batch_min_total_wei,
+                params,
+            );
+        };
 
         if shadow_mode {
             info!(
                 batch_len = batch_params.len(),
                 gross_profit_eth = %format_eth(gross_profit_eth),
                 net_after_all_gas = %format_eth(net_profit_after_all_gas),
+                min_total_value_eth = %format_eth(min_total_value_wei),
                 dynamic_priority_fee_wei = dynamic_priority_fee,
-                gas_limit = batch_gas_limit,
+                expected_gas_used = surviving_expected_gas,
+                tx_gas_limit = batch_tx_gas_limit,
                 "[SHADOW BATCH] eth_call executeBatchArbPacked simulation PASSED"
             );
             return Ok(ExecutionOutcome::ShadowSimulated {
@@ -967,20 +1684,24 @@ impl ArbExecutorClient {
         }
 
         let max_fee_per_gas = compute_max_fee_per_gas(current_base_fee_wei, dynamic_priority_fee);
+        let batch_len = batch_params.len();
         let calldata = Bytes::from(
             IArbExecutor::executeBatchArbPackedCall {
                 batch: batch_params,
                 maxBlockNumber: max_block_u64,
+                minTotalValueWei: min_total_value_wei,
             }
             .abi_encode(),
         );
 
         info!(
-            batch_len = active_indices.len(),
+            batch_len,
             gross_profit_eth = %format_eth(gross_profit_eth),
             est_net_profit_eth = %format_eth(net_profit_after_all_gas),
+            min_total_value_eth = %format_eth(min_total_value_wei),
             calldata_bytes = calldata.len(),
-            gas_limit = batch_gas_limit,
+            expected_gas_used = surviving_expected_gas,
+            tx_gas_limit = batch_tx_gas_limit,
             priority_fee_wei = dynamic_priority_fee,
             max_fee_wei = max_fee_per_gas,
             max_block = max_block_u64,
@@ -988,11 +1709,12 @@ impl ArbExecutorClient {
             "Broadcasting atomic executeBatchArbPacked raw tx..."
         );
 
-        let (tx_hash, nonce) = self
+        let (tx_hash, nonce, signer_idx) = self
             .sign_and_broadcast_serialized(
+                SignerLane::DexArb,
                 self.executor_address,
                 calldata,
-                batch_gas_limit,
+                batch_tx_gas_limit,
                 dynamic_priority_fee,
                 max_fee_per_gas,
             )
@@ -1002,6 +1724,7 @@ impl ArbExecutorClient {
         Ok(ExecutionOutcome::Executed {
             tx_hash,
             nonce,
+            signer_idx,
             max_block_number: max_block_u64,
             priority_fee_wei: dynamic_priority_fee,
             max_fee_per_gas,
@@ -1009,7 +1732,58 @@ impl ArbExecutorClient {
         })
     }
 
-    /// UniswapX 意图吃单入口：持久化连接 `eth_call` 预演后，本地手签并并发广播（含全口径 Gas 覆盖的 `minProfit` + `maxBlockNumber` 保护）
+    /// 热钱包低余额自补充：先免费 `eth_call` 预演合约 `refillOperatorGas()`（冷却未满/未启用/合约无 WETH 均 0 Gas 退出），
+    /// 通过后再持 Nonce 互斥锁串行签名广播，避免 7x24 运行热钱包 Gas 耗尽停机。
+    pub async fn try_refill_operator_gas(
+        &self,
+        current_base_fee_wei: u128,
+    ) -> Result<Option<(B256, u64, U256)>> {
+        let contract = IArbExecutor::new(self.executor_address, &self.primary_provider);
+        let refilled_wei = match contract
+            .refillOperatorGas()
+            .from(self.signer_address())
+            .call()
+            .await
+        {
+            Ok(amt) if !amt.is_zero() => amt,
+            Ok(_) => return Ok(None),
+            Err(e) => {
+                debug!(error = %e, "refillOperatorGas pre-flight skipped (disabled/cooldown/no WETH)");
+                return Ok(None);
+            }
+        };
+
+        let priority_fee = BASE_FLOOR_PRIORITY_FEE_WEI
+            .saturating_mul(2)
+            .min(self.max_priority_fee_wei.max(BASE_FLOOR_PRIORITY_FEE_WEI));
+        let max_fee_per_gas = compute_max_fee_per_gas(current_base_fee_wei, priority_fee);
+        let calldata = Bytes::from(IArbExecutor::refillOperatorGasCall {}.abi_encode());
+
+        let (tx_hash, nonce, signer_idx) = self
+            .sign_and_broadcast_serialized(
+                SignerLane::Maintenance,
+                self.executor_address,
+                calldata,
+                100_000,
+                priority_fee,
+                max_fee_per_gas,
+            )
+            .await
+            .context("failed to broadcast refillOperatorGas tx")?;
+        // 补气交易不进入套利 TxTracker，立即释放槽位在途计数
+        self.mark_signer_tx_settled(signer_idx);
+
+        info!(
+            tx = %tx_hash,
+            signer_idx,
+            nonce,
+            refilled = %format_eth(refilled_wei),
+            "Broadcasted ArbExecutor.refillOperatorGas() tx to top up hot wallet ETH"
+        );
+        Ok(Some((tx_hash, nonce, refilled_wei)))
+    }
+
+    /// UniswapX 意图吃单入口：持久化连接 `eth_call` 预演后，本地手签并并发广播（41B/跳紧凑编码 + 懒授权复用 + `maxBlockNumber` 保护）
     #[allow(clippy::too_many_arguments)]
     pub async fn simulate_and_fill_intent(
         &self,
@@ -1022,13 +1796,15 @@ impl ArbExecutorClient {
         current_base_fee_wei: u128,
         l1_data_fee_wei: u128,
     ) -> Result<ExecutionOutcome> {
-        let steps = build_steps_from_hops(store, &plan.hops)?;
-        if steps.is_empty() {
+        if plan.hops.is_empty() {
             bail!("intent route must have at least 1 hop");
         }
+        let packed_steps = encode_packed_steps(store, &plan.hops)?;
 
-        let max_block_u64 = current_block_hint.map(|b| b.saturating_add(3)).unwrap_or(0);
-        let max_block_number = U256::from(max_block_u64);
+        // 目标打包区块为下一块且不早于 auction_start_block（在 startBlock - 1 提前打入 startBlock 当块）
+        let target_block =
+            current_block_hint.map(|b| b.saturating_add(1).max(plan.order.auction_start_block));
+        let max_block_u64 = target_block.map(|b| b.saturating_add(6)).unwrap_or(0);
 
         let signed = IArbExecutor::SignedOrder {
             order: plan.order.encoded_order.clone(),
@@ -1037,42 +1813,128 @@ impl ArbExecutorClient {
 
         let bid_priority_fee = plan.priority_fee_wei.min(self.max_priority_fee_wei);
         let max_fee_per_gas = compute_max_fee_per_gas(current_base_fee_wei, bid_priority_fee);
-        let intent_gas_limit = self.gas_limit.max(280_000);
+        let mut expected_gas_used = estimate_intent_gas_units(&plan.hops);
+        let mut intent_tx_gas_limit =
+            apply_gas_limit_buffer(expected_gas_used, 130, self.gas_limit.max(260_000));
 
-        let contract = IArbExecutor::new(self.executor_address, &self.primary_provider);
-
-        // 注入真实 EIP-1559 竞价参数：PriorityOrderReactor 依赖 tx.gasprice - block.basefee
-        // 按 mpsPerPriorityFeeWei 动态缩放用户应收输出，缺省 gas_price 会导致模拟失真或误 Revert。
-        let simulated_profit = match contract
-            .fillUniswapX(
+        // 优先使用进程内 < 1ms revm 模拟（已注入 bid_priority_fee 与目标起拍块号），未启用或未同步时降级远程 eth_call
+        let simulated_profit = if let Some(Ok((local_profit_opt, sim_out))) = self
+            .try_local_revm_intent(
                 plan.order.reactor,
                 signed.clone(),
-                steps.clone(),
-                U256::from(1u64),
-                max_block_number,
+                packed_steps.clone(),
+                max_block_u64,
+                plan.order.auction_start_block,
+                current_block_hint,
+                current_base_fee_wei,
+                bid_priority_fee,
             )
-            .from(self.signer.address())
-            .max_fee_per_gas(max_fee_per_gas)
-            .max_priority_fee_per_gas(bid_priority_fee)
-            .call()
             .await
         {
-            Ok(profit) => profit,
-            Err(e) => {
-                warn!(
-                    order_hash = %plan.order.order_hash,
-                    bid_priority_fee_wei = bid_priority_fee,
-                    error = %e,
-                    "[INTENT] eth_call pre-flight simulation reverted; aborted with 0 gas spent"
-                );
-                return Ok(ExecutionOutcome::SimulationReverted(e.to_string()));
+            match local_profit_opt {
+                Some(profit) => {
+                    expected_gas_used = sim_out.gas_used.max(120_000);
+                    intent_tx_gas_limit = apply_gas_limit_buffer(expected_gas_used, 120, 180_000);
+                    debug!(
+                        order_hash = %plan.order.order_hash,
+                        sim_us = sim_out.elapsed_us,
+                        gas_used = sim_out.gas_used,
+                        tx_gas_limit = intent_tx_gas_limit,
+                        "[LOCAL REVM INTENT] fillUniswapXPacked pre-flight simulation PASSED"
+                    );
+                    profit
+                }
+                None => {
+                    let reason = sim_out
+                        .revert_reason
+                        .unwrap_or_else(|| "local_revm_intent_reverted".to_string());
+                    return Ok(ExecutionOutcome::SimulationReverted(format!(
+                        "local_revm_intent({}us): {}",
+                        sim_out.elapsed_us, reason
+                    )));
+                }
+            }
+        } else {
+            let contract = IArbExecutor::new(self.executor_address, &self.primary_provider);
+            let caller = self.signer_address();
+            let pre_start_block =
+                current_block_hint.is_some_and(|b| b < plan.order.auction_start_block);
+
+            // 注入真实 EIP-1559 竞价参数：PriorityOrderReactor 依赖 tx.gasprice - block.basefee
+            // 按 mpsPerPriorityFeeWei 动态缩放用户应收输出；若在 startBlock-1 提前抢跑起拍块，优先在 pending 块（latest+1）模拟
+            let call_res = if pre_start_block {
+                let pending_res = contract
+                    .fillUniswapXPacked(
+                        plan.order.reactor,
+                        signed.clone(),
+                        packed_steps.clone(),
+                        U256::from(1u64),
+                        max_block_u64,
+                    )
+                    .from(caller)
+                    .max_fee_per_gas(max_fee_per_gas)
+                    .max_priority_fee_per_gas(bid_priority_fee)
+                    .block(BlockId::pending())
+                    .call()
+                    .await;
+                match pending_res {
+                    Ok(profit) => Ok(profit),
+                    Err(e) => {
+                        let msg = e.to_string().to_lowercase();
+                        if msg.contains("pending") || msg.contains("unsupported") {
+                            contract
+                                .fillUniswapXPacked(
+                                    plan.order.reactor,
+                                    signed.clone(),
+                                    packed_steps.clone(),
+                                    U256::from(1u64),
+                                    max_block_u64,
+                                )
+                                .from(caller)
+                                .max_fee_per_gas(max_fee_per_gas)
+                                .max_priority_fee_per_gas(bid_priority_fee)
+                                .call()
+                                .await
+                        } else {
+                            Err(e)
+                        }
+                    }
+                }
+            } else {
+                contract
+                    .fillUniswapXPacked(
+                        plan.order.reactor,
+                        signed.clone(),
+                        packed_steps.clone(),
+                        U256::from(1u64),
+                        max_block_u64,
+                    )
+                    .from(caller)
+                    .max_fee_per_gas(max_fee_per_gas)
+                    .max_priority_fee_per_gas(bid_priority_fee)
+                    .call()
+                    .await
+            };
+
+            match call_res {
+                Ok(profit) => profit,
+                Err(e) => {
+                    warn!(
+                        order_hash = %plan.order.order_hash,
+                        bid_priority_fee_wei = bid_priority_fee,
+                        pre_start_block,
+                        error = %e,
+                        "[INTENT] eth_call pre-flight simulation reverted; aborted with 0 gas spent"
+                    );
+                    return Ok(ExecutionOutcome::SimulationReverted(e.to_string()));
+                }
             }
         };
 
         let sim_profit_eth =
             estimate_value_in_weth(store, plan.order.output_token, simulated_profit);
         let total_gas_cost_wei = U256::from(current_base_fee_wei.saturating_add(bid_priority_fee))
-            .saturating_mul(U256::from(intent_gas_limit))
+            .saturating_mul(U256::from(expected_gas_used))
             .saturating_add(U256::from(l1_data_fee_wei));
         let Some(gas_covered_min_profit) = compute_onchain_min_profit_token(
             plan.order.output_token,
@@ -1102,8 +1964,10 @@ impl ArbExecutorClient {
                 onchain_min_profit = %onchain_min_profit,
                 net_profit_eth = %format_eth(net_profit_eth),
                 bid_priority_fee_wei = bid_priority_fee,
+                expected_gas_used,
+                tx_gas_limit = intent_tx_gas_limit,
                 max_block = max_block_u64,
-                "[SHADOW INTENT] eth_call fillUniswapX simulation PASSED (tx not broadcast)"
+                "[SHADOW INTENT] eth_call fillUniswapXPacked simulation PASSED (tx not broadcast)"
             );
             return Ok(ExecutionOutcome::ShadowSimulated {
                 simulated_profit_wei: net_profit_eth,
@@ -1111,12 +1975,12 @@ impl ArbExecutorClient {
         }
 
         let calldata = Bytes::from(
-            IArbExecutor::fillUniswapXCall {
+            IArbExecutor::fillUniswapXPackedCall {
                 reactor: plan.order.reactor,
                 signedOrder: signed,
-                steps,
+                packedSteps: packed_steps,
                 minProfit: onchain_min_profit,
-                maxBlockNumber: max_block_number,
+                maxBlockNumber: max_block_u64,
             }
             .abi_encode(),
         );
@@ -1125,29 +1989,40 @@ impl ArbExecutorClient {
             order_hash = %plan.order.order_hash,
             est_net_profit_eth = %format_eth(net_profit_eth),
             onchain_min_profit = %onchain_min_profit,
+            calldata_bytes = calldata.len(),
+            expected_gas_used,
+            tx_gas_limit = intent_tx_gas_limit,
             priority_fee_wei = bid_priority_fee,
             max_fee_wei = max_fee_per_gas,
             max_block = max_block_u64,
             nodes = self.broadcast_providers.len(),
-            "Broadcasting raw UniswapX fillUniswapX tx..."
+            "Broadcasting raw UniswapX fillUniswapXPacked tx..."
         );
 
-        let (tx_hash, nonce) = self
+        let (tx_hash, nonce, signer_idx) = self
             .sign_and_broadcast_serialized(
+                SignerLane::Intent,
                 self.executor_address,
                 calldata,
-                intent_gas_limit,
+                intent_tx_gas_limit,
                 bid_priority_fee,
                 max_fee_per_gas,
             )
             .await
-            .context("failed to broadcast fillUniswapX raw tx")?;
+            .context("failed to broadcast fillUniswapXPacked raw tx")?;
 
-        info!(tx = %tx_hash, nonce, order_hash = %plan.order.order_hash, "UniswapX intent fill raw tx broadcast");
+        info!(
+            tx = %tx_hash,
+            signer_idx,
+            nonce,
+            order_hash = %plan.order.order_hash,
+            "UniswapX intent fill raw tx broadcast"
+        );
 
         Ok(ExecutionOutcome::Executed {
             tx_hash,
             nonce,
+            signer_idx,
             max_block_number: max_block_u64,
             priority_fee_wei: bid_priority_fee,
             max_fee_per_gas,
@@ -1460,5 +2335,196 @@ mod tests {
         assert!(new_pf >= old_pf * 11 / 10);
         assert!(new_max_fee >= old_max_fee * 11 / 10);
         assert!(new_max_fee >= new_pf);
+    }
+
+    #[test]
+    fn test_compute_eth_rate_wad_handles_weth_usdc_and_low_price_tokens() {
+        let wad = U256::from(1_000_000_000_000_000_000u128);
+        // 1. WETH 恒为 1e18
+        assert_eq!(
+            compute_eth_rate_wad(WETH, U256::from(100u64), U256::from(100u64)),
+            wad
+        );
+
+        // 2. USDC (6 decimals): 30 USDC (= 30_000_000) == 0.01 WETH (= 1e16 wei)
+        let gross_usdc = U256::from(30_000_000u64);
+        let gross_eth = U256::from(10_000_000_000_000_000u128);
+        let rate_usdc = compute_eth_rate_wad(USDC, gross_usdc, gross_eth);
+        // 链上换算：(p * rate) / 1e18 不得高估，且误差 <= 1 wei
+        let reconstructed = (gross_usdc * rate_usdc) / wad;
+        assert!(reconstructed <= gross_eth);
+        assert!(gross_eth - reconstructed <= U256::from(1u64));
+
+        // 3. 零值保护
+        assert_eq!(
+            compute_eth_rate_wad(USDC, U256::ZERO, gross_eth),
+            U256::ZERO
+        );
+    }
+
+    #[test]
+    fn test_expected_gas_decoupled_from_tx_gas_limit_boosts_pga_priority_fee() {
+        let hops = vec![
+            SwapHop {
+                pool_address: Address::ZERO,
+                protocol: DexProtocol::UniswapV3,
+                fee_pips: 500,
+                tick_spacing: 10,
+                zero_for_one: true,
+                token_in: WETH,
+                token_out: USDC,
+            },
+            SwapHop {
+                pool_address: Address::ZERO,
+                protocol: DexProtocol::UniswapV3,
+                fee_pips: 3000,
+                tick_spacing: 60,
+                zero_for_one: false,
+                token_in: USDC,
+                token_out: WETH,
+            },
+        ];
+        let expected_gas = estimate_arb_gas_units(&hops);
+        let tx_gas_limit = apply_gas_limit_buffer(expected_gas, 130, 220_000);
+        assert!(tx_gas_limit > expected_gas);
+
+        let gross = U256::from(10_000_000_000_000_000u128); // 0.01 ETH
+        let base_fee = 10_000_000u128;
+        let l1_fee = 5_000_000_000_000u128;
+        let min_profit = U256::from(500_000_000_000_000u128);
+
+        let (pf_expected, _) = compute_profitable_priority_fee(
+            gross,
+            base_fee,
+            l1_fee,
+            expected_gas,
+            BASE_FLOOR_PRIORITY_FEE_WEI,
+            50_000_000_000,
+            3500,
+            min_profit,
+        )
+        .unwrap();
+        let (pf_diluted, _) = compute_profitable_priority_fee(
+            gross,
+            base_fee,
+            l1_fee,
+            tx_gas_limit,
+            BASE_FLOOR_PRIORITY_FEE_WEI,
+            50_000_000_000,
+            3500,
+            min_profit,
+        )
+        .unwrap();
+
+        // 解耦后使用 expected_gas 作为分母，priorityFee 应显著高于被 1.3x gas_limit 稀释后的报价
+        assert!(
+            pf_expected > pf_diluted * 12 / 10,
+            "expected decoupled priority_fee ({}) to be >20% higher than diluted ({})",
+            pf_expected,
+            pf_diluted
+        );
+
+        let intent_1hop = estimate_intent_gas_units(&hops[..1]);
+        let intent_2hop = estimate_intent_gas_units(&hops);
+        assert!(intent_2hop > intent_1hop);
+
+        // 验证池对池直连省气模型：V3->V2 应低于 V2->V3（V3 可直接把输出打入 V2 池省去 1 次中转 transfer）
+        let v2_hop = SwapHop {
+            pool_address: Address::ZERO,
+            protocol: DexProtocol::UniswapV2,
+            fee_pips: 3000,
+            tick_spacing: 0,
+            zero_for_one: false,
+            token_in: USDC,
+            token_out: WETH,
+        };
+        let v3_to_v2 = estimate_arb_gas_units(&[hops[0].clone(), v2_hop.clone()]);
+        let v2_to_v3 = estimate_arb_gas_units(&[v2_hop, hops[0].clone()]);
+        assert!(
+            v3_to_v2 < v2_to_v3,
+            "direct V3->V2 ({}) should save gas vs V2->V3 ({})",
+            v3_to_v2,
+            v2_to_v3
+        );
+    }
+
+    #[test]
+    fn test_adaptive_bidder_ramps_on_outbid_and_decays_on_win() {
+        let p_hot = address!("0000000000000000000000000000000000000a01");
+        let p_cold = address!("0000000000000000000000000000000000000a02");
+        let bidder = AdaptiveBidder::new(true, 5000, 9000);
+
+        assert_eq!(bidder.effective_bribe_bps(&[p_hot, p_cold]), 5000);
+
+        // 连续 3 次被抢跑：+1500 bps => 6500 bps
+        bidder.record_outbid(&[p_hot]);
+        bidder.record_outbid(&[p_hot]);
+        bidder.record_outbid(&[p_hot]);
+        assert_eq!(bidder.effective_bribe_bps(&[p_hot]), 6500);
+        // 路径含高竞争池 + 低竞争池时，取竞争度更高的池子出价比例
+        assert_eq!(bidder.effective_bribe_bps(&[p_hot, p_cold]), 6500);
+        // 低竞争池不受影响
+        assert_eq!(bidder.effective_bribe_bps(&[p_cold]), 5000);
+
+        // 盈利成交温和回调 -200 bps
+        bidder.record_win(&[p_hot]);
+        assert_eq!(bidder.effective_bribe_bps(&[p_hot]), 6300);
+
+        // 连续赢单也不会跌破 min_bribe_bps (2500)
+        for _ in 0..30 {
+            bidder.record_win(&[p_cold]);
+        }
+        assert_eq!(bidder.effective_bribe_bps(&[p_cold]), 2500);
+
+        // 连续被抢跑封顶于 max_bribe_bps (9000)
+        for _ in 0..20 {
+            bidder.record_outbid(&[p_hot]);
+        }
+        assert_eq!(bidder.effective_bribe_bps(&[p_hot]), 9000);
+    }
+
+    #[test]
+    fn test_multi_eoa_signer_pool_lane_isolation_and_inflight_dispatch() {
+        // Hardhat 默认测试私钥 #0 与 #1
+        let pk0 = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let pk1 = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+        let latest_blk = Arc::new(AtomicU64::new(100));
+
+        let client = ArbExecutorClient::new(
+            8453,
+            "http://127.0.0.1:8545".to_string(),
+            &[],
+            address!("1111111111111111111111111111111111111111"),
+            pk0,
+            220_000,
+            500_000_000_000,
+            5000,
+            false,
+        )
+        .unwrap()
+        .with_extra_signers(&[pk1.to_string(), pk0.to_string()]) // 重复私钥应自动去重
+        .unwrap()
+        .with_latest_block(Arc::clone(&latest_blk));
+
+        assert_eq!(client.signer_count(), 2);
+        // 默认空闲时：DexArb 走槽位 0，Intent 走隔离槽位 1，Maintenance 走槽位 0
+        assert_eq!(client.select_signer_idx(SignerLane::DexArb), 0);
+        assert_eq!(client.select_signer_idx(SignerLane::Intent), 1);
+        assert_eq!(client.select_signer_idx(SignerLane::Maintenance), 0);
+
+        // 槽位 0 有一笔在途单时，新 DexArb 自动切到空闲槽位 1（零队头阻塞）
+        client.signers[0].in_flight.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(client.select_signer_idx(SignerLane::DexArb), 1);
+
+        // 结算后恢复空闲
+        client.mark_signer_tx_settled(0);
+        assert_eq!(client.select_signer_idx(SignerLane::DexArb), 0);
+
+        // 块高对齐锚定判断：仅当事件块 >= latest 才锚定，避免在过期块误判盈利
+        assert_eq!(client.should_pin_event_block(Some(100)), Some(100));
+        assert_eq!(client.should_pin_event_block(Some(101)), Some(101));
+        assert_eq!(client.should_pin_event_block(Some(99)), None);
+        assert!(is_block_lag_error("header not found"));
+        assert!(!is_block_lag_error("execution reverted: InsufficientProfit"));
     }
 }

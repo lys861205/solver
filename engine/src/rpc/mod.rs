@@ -11,6 +11,22 @@ use alloy::rpc::client::RpcClient;
 use alloy::transports::http::Http;
 use anyhow::{Context, Result};
 
+/// 脱敏 RPC URL 中的路径密钥或查询参数（防止 Alchemy/QuickNode API Key 明文落盘日志）
+pub fn redact_rpc_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let Some(scheme_end) = trimmed.find("://") else {
+        return trimmed.to_string();
+    };
+    let rest = &trimmed[scheme_end + 3..];
+    let host_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let base = &trimmed[..scheme_end + 3 + host_end];
+    if host_end < rest.len() {
+        format!("{}/***", base)
+    } else {
+        base.to_string()
+    }
+}
+
 /// 构造兼容 macOS TUN/代理环境的 HTTP RPC Client：
 /// - 强制 TLS 1.2，避免 rustls 0.23 后量子大包 ClientHello 分片导致代理/SNI 嗅探断连
 /// - 强制 IPv4，避开 macOS TUN/Fake-IP 下的 IPv6 黑洞
@@ -20,7 +36,7 @@ pub fn build_http_rpc_client(rpc_url: &str) -> Result<RpcClient> {
     let mut builder = reqwest::Client::builder()
         .http1_only()
         .tcp_nodelay(true)
-        .pool_max_idle_per_host(8)
+        .pool_max_idle_per_host(16)
         .pool_idle_timeout(Duration::from_secs(90))
         .tls_version_max(reqwest::tls::Version::TLS_1_2)
         .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))

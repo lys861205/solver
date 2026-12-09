@@ -32,6 +32,11 @@ sol! {
         address recipient;
     }
 
+    /// UniswapX PriorityOrder Cosigner 附带的起拍目标块数据
+    struct PriorityCosignerData {
+        uint256 auctionTargetBlock;
+    }
+
     /// Base 链 UniswapX PriorityOrder 标准 ABI 编码结构
     struct PriorityOrder {
         OrderInfo info;
@@ -125,7 +130,23 @@ impl DecodedIntentOrder {
         }
 
         let deadline = u64::try_from(decoded.info.deadline).unwrap_or(u64::MAX);
-        let auction_start_block = u64::try_from(decoded.auctionStartBlock).unwrap_or(0);
+        let raw_start_block = u64::try_from(decoded.auctionStartBlock).unwrap_or(0);
+        // PriorityOrderLib: 当 cosigner != address(0) 且 cosignerData 携带非零 auctionTargetBlock 时，
+        // 链上真实起拍块由 cosignerData.auctionTargetBlock 生效（常见于用户签名时 auctionStartBlock = 0）
+        let cosigner_target_block =
+            if !decoded.cosigner.is_zero() && !decoded.cosignerData.is_empty() {
+                PriorityCosignerData::abi_decode(&decoded.cosignerData)
+                    .ok()
+                    .and_then(|cd| u64::try_from(cd.auctionTargetBlock).ok())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+        let auction_start_block = if cosigner_target_block > 0 {
+            cosigner_target_block.max(raw_start_block)
+        } else {
+            raw_start_block
+        };
         let baseline_priority_fee_wei =
             u128::try_from(decoded.baselinePriorityFeeWei).unwrap_or(0);
 
@@ -312,5 +333,54 @@ mod tests {
         // +100_000 wei 时：用户部分 +10% (3300)，前端费不变 (7.5) => 3307.5 USDC
         let (_, out_high) = decoded.effective_amounts(1_100_000).unwrap();
         assert_eq!(out_high, U256::from(3_307_500_000u128));
+    }
+
+    #[test]
+    fn test_priority_order_cosigner_data_overrides_auction_start_block() {
+        let swapper = address!("1111111111111111111111111111111111111111");
+        let cosigner = address!("3333333333333333333333333333333333333333");
+        let cosigner_data = PriorityCosignerData {
+            auctionTargetBlock: U256::from(28_500_123u64),
+        }
+        .abi_encode();
+
+        let order = PriorityOrder {
+            info: OrderInfo {
+                reactor: UNISWAPX_PRIORITY_ORDER_REACTOR,
+                swapper,
+                nonce: U256::from(99u64),
+                deadline: U256::from(2_000_000_000u64),
+                additionalValidationContract: Address::ZERO,
+                additionalValidationData: Bytes::new(),
+            },
+            cosigner,
+            auctionStartBlock: U256::ZERO, // 用户签名为 0，由 cosignerData 指定真实起拍块
+            baselinePriorityFeeWei: U256::from(1_000_000u64),
+            input: PriorityInput {
+                token: WETH,
+                amount: U256::from(1_000_000_000_000_000_000u128),
+                mpsPerPriorityFeeWei: U256::ZERO,
+            },
+            outputs: vec![PriorityOutput {
+                token: USDC,
+                amount: U256::from(3_000_000_000u128),
+                mpsPerPriorityFeeWei: U256::from(10u64),
+                recipient: swapper,
+            }],
+            cosignerData: Bytes::from(cosigner_data),
+            cosignature: Bytes::from_static(&[0xaa, 0xbb]),
+        };
+
+        let api_order = UniswapXApiOrder {
+            order_hash: "0xcosign".to_string(),
+            order_status: "open".to_string(),
+            chain_id: 8453,
+            encoded_order: format!("0x{}", alloy::hex::encode(order.abi_encode())),
+            signature: "0xdeadbeef".to_string(),
+            order_type: Some("Priority".to_string()),
+        };
+
+        let decoded = DecodedIntentOrder::from_api_order(&api_order).unwrap();
+        assert_eq!(decoded.auction_start_block, 28_500_123u64);
     }
 }

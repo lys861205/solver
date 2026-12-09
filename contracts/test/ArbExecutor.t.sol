@@ -17,6 +17,7 @@ import {
 interface Vm {
     function prank(address) external;
     function roll(uint256) external;
+    function warp(uint256) external;
     function deal(address, uint256) external;
     function expectRevert(bytes4) external;
     function expectRevert(bytes calldata) external;
@@ -690,7 +691,8 @@ contract ArbExecutorTest {
                 _packStep(address(v3a), 1, false, address(weth))
             ),
             amountIn: 1 ether,
-            minProfit: 0.01 ether
+            minProfit: 0.01 ether,
+            ethRateWad: 1e18
         });
         batch[1] = ArbExecutor.PackedArbParams({
             baseToken: address(usdc),
@@ -699,10 +701,12 @@ contract ArbExecutorTest {
                 _packStep(address(v3b), 1, false, address(usdc))
             ),
             amountIn: 1 ether,
-            minProfit: 0.01 ether
+            minProfit: 0.01 ether,
+            ethRateWad: 1e18
         });
 
-        uint256[] memory profits = executor.executeBatchArbPacked(batch, uint64(block.number + 2));
+        uint256[] memory profits =
+            executor.executeBatchArbPacked(batch, uint64(block.number + 2), 0.1 ether);
         require(profits.length == 2, "expected 2 packed batch profits");
         require(profits[0] > 0.05 ether && profits[1] > 0.05 ether, "packed batch profit too low");
     }
@@ -897,7 +901,8 @@ contract ArbExecutorTest {
                 _packStep(address(v3a), 1, false, address(weth))
             ),
             amountIn: 1 ether,
-            minProfit: 0.01 ether
+            minProfit: 0.01 ether,
+            ethRateWad: 1e18
         });
         batch[1] = ArbExecutor.PackedArbParams({
             baseToken: address(usdc),
@@ -906,20 +911,88 @@ contract ArbExecutorTest {
                 _packStep(address(v3b), 1, false, address(usdc))
             ),
             amountIn: 1 ether,
-            minProfit: 0.01 ether
+            minProfit: 0.01 ether,
+            ethRateWad: 1e18
         });
 
-        // 闭环 1 失败但被 try/catch 隔离，闭环 0 大肉单照常成交落袋
-        uint256[] memory profits = executor.executeBatchArbPacked(batch, uint64(block.number + 2));
+        // 1) 当剩余成交盈利足以覆盖 minTotalValueWei（如 0.05 ether）时，闭环 1 失败被隔离，闭环 0 正常落袋
+        uint256[] memory profits =
+            executor.executeBatchArbPacked(batch, uint64(block.number + 2), 0.05 ether);
         require(profits[0] > 0.05 ether, "item 0 should succeed despite item 1 revert");
         require(profits[1] == 0, "item 1 should return 0 on isolated revert");
         require(weth.balanceOf(address(executor)) == profits[0], "executor WETH mismatch");
 
-        // 若批内所有条目全部失败，整笔交易必须 Revert（避免白烧 Gas）
+        // 2) 若批内所有条目全部失败，整笔交易必须 Revert（避免白烧 Gas）
         ArbExecutor.PackedArbParams[] memory allFail = new ArbExecutor.PackedArbParams[](1);
         allFail[0] = batch[1];
         vm.expectRevert(abi.encodeWithSelector(ArbExecutor.InsufficientProfit.selector, 0, 1));
-        executor.executeBatchArbPacked(allFail, uint64(block.number + 2));
+        executor.executeBatchArbPacked(allFail, uint64(block.number + 2), 0);
+    }
+
+    function testBatchArbPackedRevertsWhenPartialFillCannotCoverMinTotalValue() public {
+        // 闭环 0（WETH）：可盈利 ~0.066 WETH（通过单条 minProfit = 0.005 WETH）
+        MockUniV2Pair v2a = new MockUniV2Pair(address(weth), address(usdc));
+        weth.mint(address(v2a), 100 ether);
+        usdc.mint(address(v2a), 108 ether);
+        v2a.sync();
+        MockUniV3Pool v3a = new MockUniV3Pool(address(weth), address(usdc), 10_000);
+        weth.mint(address(v3a), 100 ether);
+        usdc.mint(address(v3a), 100 ether);
+
+        // 闭环 1（USDC）：已被抢跑归零
+        MockUniV2Pair v2b = new MockUniV2Pair(address(usdc), address(cbbtc));
+        usdc.mint(address(v2b), 100 ether);
+        cbbtc.mint(address(v2b), 100 ether);
+        v2b.sync();
+        MockUniV3Pool v3b = new MockUniV3Pool(address(usdc), address(cbbtc), 10_000);
+        usdc.mint(address(v3b), 100 ether);
+        cbbtc.mint(address(v3b), 100 ether);
+
+        ArbExecutor.PackedArbParams[] memory batch = new ArbExecutor.PackedArbParams[](2);
+        batch[0] = ArbExecutor.PackedArbParams({
+            baseToken: address(weth),
+            packedSteps: bytes.concat(
+                _packStep(address(v2a), 0, true, address(usdc)),
+                _packStep(address(v3a), 1, false, address(weth))
+            ),
+            amountIn: 1 ether,
+            minProfit: 0.005 ether,
+            ethRateWad: 1e18
+        });
+        batch[1] = ArbExecutor.PackedArbParams({
+            baseToken: address(usdc),
+            packedSteps: bytes.concat(
+                _packStep(address(v2b), 0, true, address(cbbtc)),
+                _packStep(address(v3b), 1, false, address(usdc))
+            ),
+            amountIn: 1 ether,
+            minProfit: 0.005 ether,
+            ethRateWad: 0.5e18 // 1 USDC = 0.5 WETH (模拟异本位加权)
+        });
+
+        // 整笔交易高额 PriorityFee 要求总价值 >= 0.08 ETH；
+        // 闭环 1 失败后，闭环 0 虽然自身盈利 ~0.066 ETH > 0.005 ETH，但不足 0.08 ETH => 必须整体 Revert 杜绝倒贴 Gas
+        uint256 requiredTotalWei = 0.08 ether;
+        bool revertedWithInsufficientProfit = false;
+        try executor.executeBatchArbPacked(batch, uint64(block.number + 2), requiredTotalWei) {
+            revert("expected batch revert when partial fill < minTotalValueWei");
+        } catch (bytes memory err) {
+            require(err.length == 68, "unexpected revert payload length");
+            bytes4 sel;
+            uint256 actualVal;
+            uint256 minVal;
+            assembly {
+                sel := mload(add(err, 32))
+                actualVal := mload(add(err, 36))
+                minVal := mload(add(err, 68))
+            }
+            require(sel == ArbExecutor.InsufficientProfit.selector, "expected InsufficientProfit");
+            require(actualVal > 0.05 ether && actualVal < requiredTotalWei, "unexpected actualVal");
+            require(minVal == requiredTotalWei, "unexpected minVal");
+            revertedWithInsufficientProfit = true;
+        }
+        require(revertedWithInsufficientProfit, "must revert with InsufficientProfit");
+        require(weth.balanceOf(address(executor)) == 0, "reverted batch must leave 0 WETH");
     }
 
     function testAutoSweepProfitRecipientDirectToColdWallet() public {
@@ -946,6 +1019,232 @@ contract ArbExecutorTest {
         require(profit > 0.05 ether, "expected >0.05 WETH profit");
         require(weth.balanceOf(coldWallet) == profit, "profit must auto-sweep to cold wallet");
         require(weth.balanceOf(address(executor)) == 0, "executor must hold 0 idle profit");
+    }
+
+    function testPackedV3ToV2AndThreeHopDirectPoolToPoolTransferArb() public {
+        // 1) 2 跳 V3 -> V2 池对池直连（Hop 0 V3 直接把 USDC 转给 Hop 1 V2 池，省去中转 transfer）
+        MockUniV3Pool v3 = new MockUniV3Pool(address(weth), address(usdc), 10_800);
+        weth.mint(address(v3), 100 ether);
+        usdc.mint(address(v3), 108 ether);
+
+        MockUniV2Pair v2 = new MockUniV2Pair(address(weth), address(usdc));
+        weth.mint(address(v2), 100 ether);
+        usdc.mint(address(v2), 100 ether);
+        v2.sync();
+
+        bytes memory packed2 = bytes.concat(
+            _packStep(address(v3), 1, true, address(usdc)),
+            _packStep(address(v2), 0, false, address(weth))
+        );
+        uint256 profit2 =
+            executor.executeArbPacked(address(weth), packed2, 1 ether, 0.01 ether, 0);
+        require(profit2 > 0.05 ether, "expected >0.05 WETH from direct V3->V2 packed arb");
+        require(weth.balanceOf(address(executor)) == profit2, "V3->V2 profit mismatch");
+
+        // 2) 3 跳 V3 -> V2 -> V2 全程池对池直连（Hop 0 V3 -> Hop 1 V2 -> Hop 2 V2）
+        MockUniV3Pool p1 = new MockUniV3Pool(address(weth), address(usdc), 10_600);
+        weth.mint(address(p1), 100 ether);
+        usdc.mint(address(p1), 106 ether);
+
+        MockUniV2Pair p2 = new MockUniV2Pair(address(usdc), address(cbbtc));
+        usdc.mint(address(p2), 100 ether);
+        cbbtc.mint(address(p2), 106 ether);
+        p2.sync();
+
+        MockUniV2Pair p3 = new MockUniV2Pair(address(cbbtc), address(weth));
+        cbbtc.mint(address(p3), 100 ether);
+        weth.mint(address(p3), 100 ether);
+        p3.sync();
+
+        bytes memory packed3 = bytes.concat(
+            _packStep(address(p1), 1, true, address(usdc)),
+            _packStep(address(p2), 0, true, address(cbbtc)),
+            _packStep(address(p3), 0, true, address(weth))
+        );
+        uint256 balBefore = weth.balanceOf(address(executor));
+        uint256 profit3 =
+            executor.executeArbPacked(address(weth), packed3, 1 ether, 0.01 ether, 0);
+        require(profit3 > 0.05 ether, "expected >0.05 WETH from direct 3-hop V3->V2->V2 arb");
+        require(weth.balanceOf(address(executor)) - balBefore == profit3, "3-hop balance mismatch");
+    }
+
+    function testZeroCapitalUniswapXPackedFillAndLazyApproveReuse() public {
+        MockPriorityOrderReactor reactor = new MockPriorityOrderReactor();
+        executor.setAllowedReactor(address(reactor), true);
+        address swapper = address(0x5A11);
+
+        // 2 跳意图路由：USDC -> CBBTC (V3) -> WETH (V2 池对池直连)
+        MockUniV3Pool p1 = new MockUniV3Pool(address(usdc), address(cbbtc), 10_000);
+        usdc.mint(address(p1), 100 ether);
+        cbbtc.mint(address(p1), 100 ether);
+
+        MockUniV2Pair p2 = new MockUniV2Pair(address(cbbtc), address(weth));
+        cbbtc.mint(address(p2), 100 ether);
+        weth.mint(address(p2), 100 ether);
+        p2.sync();
+
+        usdc.mint(swapper, 2 ether);
+        vm.prank(swapper);
+        usdc.approve(address(reactor), 2 ether);
+
+        bytes memory packedSteps = bytes.concat(
+            _packStep(address(p1), 1, true, address(cbbtc)),
+            _packStep(address(p2), 0, true, address(weth))
+        );
+
+        SignedOrder memory signed = SignedOrder({
+            order: abi.encode(swapper, address(usdc), uint256(1 ether), address(weth), uint256(0.92 ether)),
+            sig: hex"1234"
+        });
+
+        // 首次成交：懒最大授权被写入
+        uint256 profit1 = executor.fillUniswapXPacked(
+            address(reactor), signed, packedSteps, 0.01 ether, uint64(block.number + 2)
+        );
+        require(profit1 > 0.04 ether, "expected >0.04 WETH profit on packed intent #1");
+        require(
+            weth.allowance(address(executor), address(reactor)) > type(uint256).max / 2,
+            "expected lazy max allowance after first fill"
+        );
+
+        // 二次成交：直接复用授权无需再写 approve 存储槽
+        uint256 profit2 = executor.fillUniswapXPacked(
+            address(reactor), signed, packedSteps, 0.01 ether, uint64(block.number + 2)
+        );
+        require(profit2 > 0.02 ether, "expected >0.02 WETH profit on packed intent #2");
+        require(weth.balanceOf(swapper) == 1.84 ether, "swapper must receive both fills");
+    }
+
+    function testInlineGasAutoRefillDuringArbAndSweep() public {
+        address hotBot = address(0xB071);
+        address coldWallet = address(0xC01D);
+        vm.deal(address(weth), 10 ether); // 给 Mock WETH 准备金支持 withdraw
+        vm.deal(hotBot, 0.001 ether); // 热钱包余额低于 0.005 ETH 触发线
+
+        executor.setOperator(hotBot);
+        executor.setProfitRecipient(coldWallet);
+        // 目标 0.02 ETH，触发线 0.005 ETH，单次上限 0.015 ETH，冷却 3600s
+        executor.setGasRefillConfig(address(weth), 0.02 ether, 0.005 ether, 0.015 ether, 3600);
+
+        MockUniV2Pair v2 = new MockUniV2Pair(address(weth), address(usdc));
+        weth.mint(address(v2), 100 ether);
+        usdc.mint(address(v2), 108 ether);
+        v2.sync();
+        MockUniV3Pool v3 = new MockUniV3Pool(address(weth), address(usdc), 10_000);
+        weth.mint(address(v3), 100 ether);
+        usdc.mint(address(v3), 100 ether);
+
+        bytes memory packed = bytes.concat(
+            _packStep(address(v2), 0, true, address(usdc)),
+            _packStep(address(v3), 1, false, address(weth))
+        );
+
+        vm.prank(hotBot);
+        uint256 profit = executor.executeArbPacked(address(weth), packed, 1 ether, 0.01 ether, 0);
+        require(profit > 0.05 ether, "expected >0.05 WETH profit");
+        // 热钱包应自动获得 0.015 ETH（受 maxRefillAmount 封顶），余额升至 0.016 ETH
+        require(hotBot.balance == 0.016 ether, "hotBot should receive capped inline gas top-up");
+        // 剩余利润自动归集给冷钱包
+        require(
+            weth.balanceOf(coldWallet) == profit - 0.015 ether,
+            "coldWallet should receive profit minus gas top-up"
+        );
+        require(weth.balanceOf(address(executor)) == 0, "executor should keep 0 WETH");
+    }
+
+    function testStandaloneRefillOperatorGasEnforcesCapCooldownAndOwnerOnly() public {
+        address hotBot = address(0xB072);
+        vm.deal(address(weth), 10 ether);
+        vm.deal(hotBot, 0.001 ether);
+        weth.mint(address(executor), 1 ether); // 合约内沉淀 1 WETH 利润
+
+        executor.setOperator(hotBot);
+
+        // 未启用前调用必须 Revert
+        vm.prank(hotBot);
+        vm.expectRevert(ArbExecutor.GasRefillNotNeeded.selector);
+        executor.refillOperatorGas();
+
+        // 热钱包无权篡改补气配置
+        vm.prank(hotBot);
+        vm.expectRevert(ArbExecutor.Unauthorized.selector);
+        executor.setGasRefillConfig(address(weth), 1 ether, 0.5 ether, 1 ether, 0);
+
+        // Owner 启用补气：目标 0.02 ETH，触发 0.005 ETH，单次上限 0.01 ETH，冷却 3600s
+        vm.warp(10_000);
+        executor.setGasRefillConfig(address(weth), 0.02 ether, 0.005 ether, 0.01 ether, 3600);
+
+        // 首次补气：应精准解包 0.01 ETH（受单次上限封顶）给 hotBot
+        vm.prank(hotBot);
+        uint256 r1 = executor.refillOperatorGas();
+        require(r1 == 0.01 ether, "first refill should hit maxRefillAmount cap");
+        require(hotBot.balance == 0.011 ether, "hotBot balance mismatch after refill #1");
+
+        // 冷却期内即使余额再跌也拒绝补气，杜绝泄露热钱包连续掏空
+        vm.deal(hotBot, 0.001 ether);
+        vm.prank(hotBot);
+        vm.expectRevert(
+            abi.encodeWithSelector(ArbExecutor.GasRefillCooldownActive.selector, uint256(13_600))
+        );
+        executor.refillOperatorGas();
+
+        // 冷却期结束后余额仍低于触发线 -> 允许再次补气
+        vm.warp(13_600);
+        vm.prank(hotBot);
+        uint256 r2 = executor.refillOperatorGas();
+        require(r2 == 0.01 ether, "second refill after cooldown should succeed");
+        require(hotBot.balance == 0.011 ether, "hotBot balance mismatch after refill #2");
+
+        // 冷却期过后再测余额高于触发线 -> 拒绝补气
+        vm.warp(20_000);
+        vm.prank(hotBot);
+        vm.expectRevert(ArbExecutor.GasRefillNotNeeded.selector);
+        executor.refillOperatorGas();
+    }
+
+    function testAllowedOperatorsMultiWalletPoolAndRevocation() public {
+        address secondaryBot = address(0xB073);
+        address attacker = address(0xBAD3);
+
+        MockUniV2Pair v2 = new MockUniV2Pair(address(weth), address(usdc));
+        weth.mint(address(v2), 100 ether);
+        usdc.mint(address(v2), 108 ether);
+        v2.sync();
+        MockUniV3Pool v3 = new MockUniV3Pool(address(weth), address(usdc), 10_000);
+        weth.mint(address(v3), 100 ether);
+        usdc.mint(address(v3), 100 ether);
+
+        bytes memory packed = bytes.concat(
+            _packStep(address(v2), 0, true, address(usdc)),
+            _packStep(address(v3), 1, false, address(weth))
+        );
+
+        // 非 Owner 不能授权额外热钱包
+        vm.prank(attacker);
+        vm.expectRevert(ArbExecutor.Unauthorized.selector);
+        executor.setAllowedOperator(secondaryBot, true);
+
+        // 未授权前 secondaryBot 无法执行套利
+        vm.prank(secondaryBot);
+        vm.expectRevert(ArbExecutor.Unauthorized.selector);
+        executor.executeArbPacked(address(weth), packed, 1 ether, 0.01 ether, 0);
+
+        // Owner 将 secondaryBot 加入多热钱包池后可正常执行，但仍无权提现
+        executor.setAllowedOperator(secondaryBot, true);
+        require(executor.allowedOperators(secondaryBot), "secondaryBot should be allowed");
+        vm.prank(secondaryBot);
+        uint256 profit = executor.executeArbPacked(address(weth), packed, 1 ether, 0.01 ether, 0);
+        require(profit > 0.05 ether, "secondaryBot arb should succeed");
+
+        vm.prank(secondaryBot);
+        vm.expectRevert(ArbExecutor.Unauthorized.selector);
+        executor.withdrawToken(address(weth), secondaryBot);
+
+        // 吊销后立即失效
+        executor.setAllowedOperator(secondaryBot, false);
+        vm.prank(secondaryBot);
+        vm.expectRevert(ArbExecutor.Unauthorized.selector);
+        executor.executeArbPacked(address(weth), packed, 1 ether, 0.01 ether, 0);
     }
 }
 
