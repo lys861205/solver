@@ -1190,9 +1190,12 @@ async fn drain_block_event_batch(
     );
 
     if !quiet_window.is_zero() && !immediate_flush {
+        let mut last_event_at = batch_start;
+        let mut flush_rx_open = true;
         loop {
             while let Ok(next_ev) = event_rx.try_recv() {
                 events_merged += 1;
+                last_event_at = Instant::now();
                 ingest(
                     next_ev,
                     latest_seen_block,
@@ -1208,16 +1211,20 @@ async fn drain_block_event_batch(
                 break;
             }
 
-            let remaining_hard = hard_deadline.saturating_duration_since(Instant::now());
-            if remaining_hard.is_zero() {
+            let now = Instant::now();
+            let remaining_hard = hard_deadline.saturating_duration_since(now);
+            let remaining_quiet =
+                quiet_window.saturating_sub(now.saturating_duration_since(last_event_at));
+            if remaining_hard.is_zero() || remaining_quiet.is_zero() {
                 break;
             }
-            let wait_for = quiet_window.min(remaining_hard);
+            let wait_for = remaining_quiet.min(remaining_hard);
             tokio::select! {
                 res = tokio::time::timeout(wait_for, event_rx.recv()) => {
                     match res {
                         Ok(Some(next_ev)) => {
                             events_merged += 1;
+                            last_event_at = Instant::now();
                             ingest(
                                 next_ev,
                                 latest_seen_block,
@@ -1236,11 +1243,19 @@ async fn drain_block_event_batch(
                         Err(_) | Ok(None) => break,
                     }
                 }
-                changed = block_flush_rx.changed() => {
-                    if changed.is_ok() {
-                        let head_blk = *block_flush_rx.borrow();
-                        if batch_block.is_some_and(|b| head_blk >= b) {
-                            break;
+                changed = block_flush_rx.changed(), if flush_rx_open => {
+                    match changed {
+                        Ok(()) => {
+                            let head_blk = *block_flush_rx.borrow();
+                            // 注意：Alchemy/PublicNode 的 `newHeads(B)` 往往早于或穿插在 `logs(B)` 之间到达，
+                            // 仅当收到严格更新的块头 `head_blk > b`（B+1 已出块）才说明块 B 日志必然结束并立刻提前冲刷；
+                            // 若 `head_blk == b`，绝不可在 0ms 处截断，否则会把同块内多笔交易/同笔多跳日志拦腰截断，制造虚假中间态价差！
+                            if batch_block.is_some_and(|b| head_blk > b) {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            flush_rx_open = false;
                         }
                     }
                 }
@@ -2939,6 +2954,75 @@ mod tests {
             elapsed < Duration::from_millis(15),
             "Flashblock immediate flush must bypass quiet_window(50ms), took {:?}",
             elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn test_same_block_new_head_does_not_prematurely_split_logs() {
+        let (tx, mut rx) = mpsc::channel::<PoolUpdateEvent>(16);
+        let (flush_tx, mut flush_rx) = watch::channel(0u64);
+        let p1 = address!("00000000000000000000000000000000000000c1");
+        let p2 = address!("00000000000000000000000000000000000000c2");
+
+        let make_ev = |pool: Address, blk: u64| PoolUpdateEvent {
+            pool_address: pool,
+            protocol: DexProtocol::UniswapV3,
+            block_number: Some(blk),
+            tx_hash: None,
+            is_reorg: false,
+            flush_immediately: false,
+            is_flashblock: false,
+            received_at: Instant::now(),
+        };
+
+        // 模拟 Alchemy/PublicNode WS：同块 newHeads(300) 早于第二条同块日志到达
+        let _ = flush_tx.send(300);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(6)).await;
+            let _ = tx.send(make_ev(p2, 300)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let mut latest_seen = 0u64;
+        let drained = drain_block_event_batch(
+            make_ev(p1, 300),
+            &mut rx,
+            &mut flush_rx,
+            &mut latest_seen,
+            Duration::from_millis(18),
+            Duration::from_millis(100),
+        )
+        .await;
+
+        assert_eq!(drained.batch_block, Some(300));
+        assert_eq!(
+            drained.events_merged, 2,
+            "same-block newHeads(300) must NOT split block 300 logs at 0ms"
+        );
+        assert!(drained.batch_pools.contains(&p1));
+        assert!(drained.batch_pools.contains(&p2));
+
+        // 若收到严格更新的块头 newHeads(301)，则必须立刻冲刷而不傻等 quiet_window
+        let (_tx2, mut rx2) = mpsc::channel::<PoolUpdateEvent>(16);
+        let flush_tx2 = flush_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let _ = flush_tx2.send(301);
+        });
+        let t0 = Instant::now();
+        let drained2 = drain_block_event_batch(
+            make_ev(p1, 300),
+            &mut rx2,
+            &mut flush_rx,
+            &mut latest_seen,
+            Duration::from_millis(80),
+            Duration::from_millis(200),
+        )
+        .await;
+        assert_eq!(drained2.batch_block, Some(300));
+        assert!(
+            t0.elapsed() < Duration::from_millis(40),
+            "strictly newer block header (301 > 300) should trigger early flush"
         );
     }
 }
