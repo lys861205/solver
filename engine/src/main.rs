@@ -13,17 +13,17 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use alloy::primitives::{Address, U256};
+use alloy::primitives::{Address, B256, U256};
 use alloy::providers::{Provider, ProviderBuilder};
 use anyhow::Result;
-use tokio::sync::{mpsc, Mutex, RwLock, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, RwLock, Semaphore};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{base_addresses, AppConfig};
 use crate::dex::{DexPool, DexProtocol};
 use crate::exec::executor::{
-    ArbExecutorClient, ExecutionOutcome, DEFAULT_BASE_L1_DATA_FEE_WEI,
+    ArbExecutorClient, ExecutionOutcome, SignerLane, DEFAULT_BASE_L1_DATA_FEE_WEI,
 };
 use crate::exec::risk::{current_utc_day, RiskConfig, RiskGuard, RiskRejection};
 use crate::exec::tracker::{spawn_tx_tracker, TrackedTx};
@@ -37,12 +37,18 @@ use crate::ops::alert::{AlertClient, AlertLevel};
 use crate::ops::journal::{load_today_daily_pnl, TradeJournal};
 use crate::ops::metrics::{spawn_metrics_server, SolverMetrics};
 use crate::rpc::{build_http_rpc_client, redact_rpc_url};
+use crate::rpc::flashblocks::{
+    run_flashblocks_ws_loop, FlashblockReceiptNotifier, LogDedupCache,
+};
 use crate::rpc::loader::{
-    default_base_token_pairs, fetch_base_l1_data_fee_wei, load_initial_pools,
-    refresh_aerodrome_cl_fees, refresh_v3_pool_ticks,
+    default_base_token_pairs, discover_pools_with_dynamic, fetch_base_l1_data_fee_wei,
+    load_pools_snapshot_from_discovered, refresh_aerodrome_cl_fees, refresh_v3_pool_ticks,
+    DynamicDiscoveryConfig,
 };
 use crate::rpc::store::{PoolStore, PoolUpdateEvent};
-use crate::rpc::subscriber::{bootstrap_ws_and_snapshot, run_ws_sync_loop};
+use crate::rpc::subscriber::{
+    bootstrap_ws_and_snapshot, run_extra_ws_race_loop, run_ws_sync_loop,
+};
 use crate::rpc::verifier::{
     format_hop_diffs, verify_hops_onchain, verify_opportunity_onchain_at_block,
 };
@@ -97,13 +103,15 @@ struct ArbWorkerMessage {
     outcome: ArbVerifyOutcome,
 }
 
-/// 后台异步热补拉指定 V3 / Aerodrome Slipstream 池的周边 Tick 与安全边界（0 阻塞主事件循环）
+/// 后台异步热补拉指定 V3 / Aerodrome Slipstream / Uniswap V4 池的周边 Tick 与安全边界（0 阻塞主事件循环）
+#[allow(clippy::too_many_arguments)]
 fn spawn_v3_tick_refresh<P>(
     provider: P,
     semaphore: Arc<Semaphore>,
     store: Arc<RwLock<PoolStore>>,
     protocol: DexProtocol,
     pool_address: Address,
+    v4_pool_id: Option<B256>,
     tick_spacing: i32,
     current_tick: i32,
 ) -> bool
@@ -116,8 +124,15 @@ where
 
     tokio::spawn(async move {
         let _permit = permit;
-        match refresh_v3_pool_ticks(&provider, protocol, pool_address, tick_spacing, current_tick)
-            .await
+        match refresh_v3_pool_ticks(
+            &provider,
+            protocol,
+            pool_address,
+            v4_pool_id,
+            tick_spacing,
+            current_tick,
+        )
+        .await
         {
             Ok((fresh_ticks, bounds)) => {
                 let tick_count = fresh_ticks.len();
@@ -209,8 +224,9 @@ fn spawn_arb_verify_and_exec<P>(
     risk_guard: Arc<Mutex<RiskGuard>>,
     wallet_balance_wei: Arc<RwLock<Option<U256>>>,
     route_key: Vec<Address>,
-    _trigger_pool: Address,
+    trigger_pool: Address,
     event_block: Option<u64>,
+    is_flashblock: bool,
     events_merged: u64,
     received_at: Instant,
     after_opt: Instant,
@@ -268,9 +284,11 @@ where
                         .simulate_and_execute(
                             &eval_snapshot,
                             &opp,
+                            Some(trigger_pool),
                             min_profit_wei,
                             false,
                             event_block,
+                            is_flashblock,
                             current_base_fee,
                             l1_data_fee_wei,
                         )
@@ -438,9 +456,11 @@ where
                             .simulate_and_execute(
                                 &sim_snapshot,
                                 &opp,
+                                Some(trigger_pool),
                                 min_profit_wei,
                                 shadow_mode,
                                 Some(v.verified_block),
+                                is_flashblock,
                                 current_base_fee,
                                 l1_data_fee_wei,
                             )
@@ -556,6 +576,7 @@ fn spawn_batch_arb_exec(
     route_key: Vec<Address>,
     _trigger_pool: Address,
     event_block: Option<u64>,
+    is_flashblock: bool,
     events_merged: u64,
     received_at: Instant,
     after_opt: Instant,
@@ -605,6 +626,7 @@ fn spawn_batch_arb_exec(
                     min_profit_wei,
                     false,
                     event_block,
+                    is_flashblock,
                     current_base_fee,
                     l1_data_fee_wei,
                 )
@@ -1089,18 +1111,20 @@ where
 struct DrainedEventBatch {
     batch_pools: HashSet<Address>,
     batch_block: Option<u64>,
+    from_flashblock: bool,
     latest_received_at: Instant,
     stale_dropped: u64,
     events_merged: u64,
 }
 
-/// 同块 WS 日志自适应静默排空：
-/// 收到首条事件后持续吸收同块突发日志——只要在 `quiet_window` 内有新日志到达就自动续期，
-/// 一旦连续 `quiet_window` 无新日志（说明该块 WS 帧已推送完毕）或达到 `max_wait` 上限即刻返回，
-/// 彻底避免固定 `2ms` 截断导致读到“巨鲸已砸盘、同块回跑尚未到达”的块内中间态幽灵套利。
+/// 同块 WS 日志自适应静默排空（支持 Flashblocks 零等待即时冲刷与 `newHeads` 区块边界冲刷）：
+/// - 若收到来自 Flashblocks 的完整 200ms 原子批次（`flush_immediately = true`），零等待直接返回求解；
+/// - 若在排空期间收到 `newHeads` 到达本块边界，立即冲刷退出，消除 8~25ms 固定等待延迟；
+/// - 否则沿用自适应静默窗口，确保同块突发日志合并完整。
 async fn drain_block_event_batch(
     first_ev: PoolUpdateEvent,
     event_rx: &mut mpsc::Receiver<PoolUpdateEvent>,
+    block_flush_rx: &mut watch::Receiver<u64>,
     latest_seen_block: &mut u64,
     quiet_window: Duration,
     max_wait: Duration,
@@ -1113,13 +1137,23 @@ async fn drain_block_event_batch(
     let mut latest_received_at = first_ev.received_at;
     let mut stale_dropped = 0u64;
     let mut events_merged = 1u64;
+    let mut immediate_flush = false;
+    let mut from_flashblock = false;
 
     let ingest = |ev: PoolUpdateEvent,
                   latest_seen: &mut u64,
                   pools: &mut HashSet<Address>,
                   b_block: &mut Option<u64>,
                   last_rx: &mut Instant,
-                  stale_cnt: &mut u64| {
+                  stale_cnt: &mut u64,
+                  flush_now: &mut bool,
+                  is_fb: &mut bool| {
+        if ev.flush_immediately {
+            *flush_now = true;
+        }
+        if ev.is_flashblock {
+            *is_fb = true;
+        }
         if let Some(nb) = ev.block_number {
             if nb < *latest_seen {
                 *stale_cnt += 1;
@@ -1143,9 +1177,11 @@ async fn drain_block_event_batch(
         &mut batch_block,
         &mut latest_received_at,
         &mut stale_dropped,
+        &mut immediate_flush,
+        &mut from_flashblock,
     );
 
-    if !quiet_window.is_zero() {
+    if !quiet_window.is_zero() && !immediate_flush {
         loop {
             while let Ok(next_ev) = event_rx.try_recv() {
                 events_merged += 1;
@@ -1156,7 +1192,12 @@ async fn drain_block_event_batch(
                     &mut batch_block,
                     &mut latest_received_at,
                     &mut stale_dropped,
+                    &mut immediate_flush,
+                    &mut from_flashblock,
                 );
+            }
+            if immediate_flush {
+                break;
             }
 
             let remaining_hard = hard_deadline.saturating_duration_since(Instant::now());
@@ -1164,20 +1205,37 @@ async fn drain_block_event_batch(
                 break;
             }
             let wait_for = quiet_window.min(remaining_hard);
-            match tokio::time::timeout(wait_for, event_rx.recv()).await {
-                Ok(Some(next_ev)) => {
-                    events_merged += 1;
-                    ingest(
-                        next_ev,
-                        latest_seen_block,
-                        &mut batch_pools,
-                        &mut batch_block,
-                        &mut latest_received_at,
-                        &mut stale_dropped,
-                    );
+            tokio::select! {
+                res = tokio::time::timeout(wait_for, event_rx.recv()) => {
+                    match res {
+                        Ok(Some(next_ev)) => {
+                            events_merged += 1;
+                            ingest(
+                                next_ev,
+                                latest_seen_block,
+                                &mut batch_pools,
+                                &mut batch_block,
+                                &mut latest_received_at,
+                                &mut stale_dropped,
+                                &mut immediate_flush,
+                                &mut from_flashblock,
+                            );
+                            if immediate_flush {
+                                break;
+                            }
+                        }
+                        // 连续 quiet_window 无新日志到达（本块日志推送完毕）或通道关闭
+                        Err(_) | Ok(None) => break,
+                    }
                 }
-                // 连续 quiet_window 无新日志到达（本块日志推送完毕）或通道关闭
-                Err(_) | Ok(None) => break,
+                changed = block_flush_rx.changed() => {
+                    if changed.is_ok() {
+                        let head_blk = *block_flush_rx.borrow();
+                        if batch_block.is_some_and(|b| head_blk >= b) {
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1192,39 +1250,89 @@ async fn drain_block_event_batch(
             &mut batch_block,
             &mut latest_received_at,
             &mut stale_dropped,
+            &mut immediate_flush,
+            &mut from_flashblock,
         );
     }
 
     DrainedEventBatch {
         batch_pools,
         batch_block,
+        from_flashblock,
         latest_received_at,
         stale_dropped,
         events_merged,
     }
 }
 
+/// 池子粒度在途去重锁记录（附带锁定区块号，配合多 EOA 空闲槽位与 Flashblocks 200ms 核销消除热门池长期阻塞）
+#[derive(Debug, Clone, Copy)]
+struct InFlightPoolLock {
+    count: usize,
+    locked_block: Option<u64>,
+}
+
 /// 池子粒度在途去重锁辅助函数（统一覆盖单路径与 Batch 路径，杜绝跨模式穿透）
 #[inline]
-fn has_inflight_pool(in_flight_pools: &HashMap<Address, usize>, pools: &[Address]) -> bool {
+fn has_inflight_pool(in_flight_pools: &HashMap<Address, InFlightPoolLock>, pools: &[Address]) -> bool {
     pools.iter().any(|p| in_flight_pools.contains_key(p))
 }
 
+/// 结合区块推进与空闲 EOA 状态判定池子是否需要跳过：
+/// - 同块或无空闲 EOA 时严格互斥；
+/// - 若已推进到严格更新的区块（`current_block > locked_block`）且存在空闲 EOA，则允许立即在新状态上发单，
+///   彻底避免慢速 HTTP `eth_getTransactionReceipt` 轮询把热门池锁死 300ms~2s。
 #[inline]
-fn acquire_inflight_pools(in_flight_pools: &mut HashMap<Address, usize>, pools: &[Address]) {
+fn is_pool_locked_for_block(
+    in_flight_pools: &HashMap<Address, InFlightPoolLock>,
+    pools: &[Address],
+    current_block: Option<u64>,
+    allow_newer_block_bypass: bool,
+) -> bool {
+    pools.iter().any(|p| match in_flight_pools.get(p) {
+        None => false,
+        Some(entry) => {
+            if allow_newer_block_bypass {
+                if let (Some(cur), Some(locked)) = (current_block, entry.locked_block) {
+                    if cur > locked {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+    })
+}
+
+#[inline]
+fn acquire_inflight_pools(
+    in_flight_pools: &mut HashMap<Address, InFlightPoolLock>,
+    pools: &[Address],
+    block_number: Option<u64>,
+) {
     for &p in pools {
-        *in_flight_pools.entry(p).or_insert(0) += 1;
+        let entry = in_flight_pools.entry(p).or_insert(InFlightPoolLock {
+            count: 0,
+            locked_block: block_number,
+        });
+        entry.count += 1;
+        if let Some(bn) = block_number {
+            entry.locked_block = Some(entry.locked_block.map_or(bn, |cur| cur.max(bn)));
+        }
     }
 }
 
 #[inline]
-fn release_inflight_pools(in_flight_pools: &mut HashMap<Address, usize>, pools: &[Address]) {
+fn release_inflight_pools(
+    in_flight_pools: &mut HashMap<Address, InFlightPoolLock>,
+    pools: &[Address],
+) {
     for &p in pools {
-        if let Some(cnt) = in_flight_pools.get_mut(&p) {
-            if *cnt <= 1 {
+        if let Some(entry) = in_flight_pools.get_mut(&p) {
+            if entry.count <= 1 {
                 in_flight_pools.remove(&p);
             } else {
-                *cnt -= 1;
+                entry.count -= 1;
             }
         }
     }
@@ -1391,6 +1499,7 @@ async fn main() -> Result<()> {
             .with_extra_signers(&cfg.extra_private_keys)?
             .with_adaptive_bidding(cfg.adaptive_bidding, cfg.max_bribe_bps)
             .with_max_block_offset(cfg.max_block_offset)
+            .with_state_guard(cfg.enable_state_guard)
             .with_latest_block(Arc::clone(&latest_block_number));
             if let Some(ref db) = local_revm_db {
                 client = client.with_local_db(Arc::clone(db));
@@ -1472,13 +1581,22 @@ async fn main() -> Result<()> {
         .l1_data_fee_wei
         .store(initial_l1_u64, Ordering::Relaxed);
 
-    // 2. 零盲窗冷启动：先连 WS 订阅并缓冲日志 -> 锚定单一块高并发 Multicall3 快照 -> 重放 >snapshot_block 日志并建图
+    let dyn_cfg = DynamicDiscoveryConfig {
+        enabled: cfg.dynamic_discovery_enabled,
+        lookback_blocks: cfg.dynamic_discovery_lookback_blocks,
+        max_pools: cfg.dynamic_max_pools,
+        extra_tokens: cfg.extra_tokens.clone(),
+        token_blacklist: cfg.token_blacklist.clone(),
+    };
+
+    // 2. 零盲窗冷启动：先连 WS 订阅并缓冲日志 -> 锚定单一块高并发 Multicall3 快照（含 Uniswap V4 + 动态活跃长尾池） -> 重放 >snapshot_block 日志并建图
     let (initial_store, initial_graph, initial_ws_session) = match bootstrap_ws_and_snapshot(
         &cfg.http_rpc_url,
         &cfg.ws_rpc_url,
         &token_pairs,
         &base_tokens,
         cfg.max_cycle_hops,
+        &dyn_cfg,
         None,
         &gas_price_wei,
         &latest_block_number,
@@ -1500,20 +1618,29 @@ async fn main() -> Result<()> {
                 error = %e,
                 "Zero-gap WS bootstrap failed on startup; falling back to concurrent HTTP snapshot (WS loop will reconnect)"
             );
-            let st = load_initial_pools(&http_provider, &token_pairs).await?;
+            let discovered = discover_pools_with_dynamic(&http_provider, &token_pairs, &dyn_cfg).await?;
+            let (st, blk) = load_pools_snapshot_from_discovered(&http_provider, &discovered).await?;
             let gr = ArbGraph::build_multi_base_with_hops(&st, &base_tokens, cfg.max_cycle_hops);
-            let blk = http_provider.get_block_number().await.unwrap_or(0);
             latest_block_number.fetch_max(blk, Ordering::Relaxed);
             metrics.latest_block.fetch_max(blk, Ordering::Relaxed);
             (st, gr, None)
         }
     };
 
+    // 合并所有动态发现的活跃代币进入共享白名单（同时覆盖 DEX 套利与 UniswapX 意图单）
+    allowed_tokens.extend(initial_store.all_tokens());
+    let shared_allowed_tokens = Arc::new(RwLock::new(allowed_tokens.clone()));
+
     info!(
         pools = initial_store.len(),
+        v4_pools = initial_store.v4_pool_ids().len(),
+        tokens = allowed_tokens.len(),
         base_tokens = initial_graph.base_tokens.len(),
         cycles = initial_graph.cycles.len(),
-        "Built multi-base arbitrage graph (WETH/USDC/cbBTC/AERO, 2-hop & 3-hop)"
+        dynamic_discovery = dyn_cfg.enabled,
+        flashblocks = cfg.flashblocks_ws_url.is_some(),
+        extra_ws_feeds = cfg.extra_ws_rpc_urls.len(),
+        "Built multi-base arbitrage graph (UniV2/V3/V4 + Aero + PancakeV3 + SushiV3 + Dynamic Long-Tail)"
     );
 
     let store = Arc::new(RwLock::new(initial_store));
@@ -1825,15 +1952,22 @@ async fn main() -> Result<()> {
         });
     }
 
-    // 4. 启动引擎 A：零盲窗 WebSocket 事件驱动池子同步 + Reorg 原地自愈 + newHeads 实时 baseFee 追踪循环
-    let (event_tx, mut event_rx) = mpsc::channel(256);
+    // 4. 启动引擎 A：零盲窗主 WS + 可选 Base 200ms Flashblocks 流 + 可选多 WS 竞速流（共享 LogDedupCache）
+    let (event_tx, mut event_rx) = mpsc::channel(512);
+    let (block_flush_tx, mut block_flush_rx) = watch::channel(0u64);
+    let log_dedup = LogDedupCache::new(16_384);
     {
         let ws_store = Arc::clone(&store);
         let ws_graph = Arc::clone(&arb_graph);
+        let ws_allowed = Arc::clone(&shared_allowed_tokens);
         let http_rpc = cfg.http_rpc_url.clone();
         let ws_rpc = cfg.ws_rpc_url.clone();
         let pairs_clone = token_pairs.clone();
         let bases_clone = base_tokens.clone();
+        let ws_dyn_cfg = dyn_cfg.clone();
+        let ws_event_tx = event_tx.clone();
+        let ws_flush_tx = block_flush_tx.clone();
+        let ws_dedup = log_dedup.clone();
         let ws_base_fee = Arc::clone(&gas_price_wei);
         let ws_block_num = Arc::clone(&latest_block_number);
         let ws_alerts = alerts.clone();
@@ -1846,9 +1980,13 @@ async fn main() -> Result<()> {
                 bases_clone,
                 cfg.max_cycle_hops,
                 cfg.pool_rediscover_secs,
+                ws_dyn_cfg,
                 ws_store,
                 ws_graph,
-                event_tx,
+                ws_allowed,
+                ws_event_tx,
+                ws_flush_tx,
+                ws_dedup,
                 ws_base_fee,
                 ws_block_num,
                 ws_alerts,
@@ -1859,10 +1997,69 @@ async fn main() -> Result<()> {
         });
     }
 
-    // 5. 启动引擎 B：UniswapX Base 用户意图订单流轮询循环
+    // 4.1 可选启动 Base 200ms Flashblocks WebSocket 预确认流（零等待即时冲刷 + 200ms 交易回执核销）
+    let fb_receipt_notifier = cfg
+        .flashblocks_ws_url
+        .as_ref()
+        .map(|_| FlashblockReceiptNotifier::new(2_048));
+    if let (Some(fb_ws_url), Some(fb_notifier)) = (
+        cfg.flashblocks_ws_url.clone(),
+        fb_receipt_notifier.clone(),
+    ) {
+        let fb_store = Arc::clone(&store);
+        let fb_event_tx = event_tx.clone();
+        let fb_dedup = log_dedup.clone();
+        let fb_base_fee = Arc::clone(&gas_price_wei);
+        let fb_block_num = Arc::clone(&latest_block_number);
+        let fb_metrics = Arc::clone(&metrics);
+        tokio::spawn(async move {
+            run_flashblocks_ws_loop(
+                fb_ws_url,
+                fb_store,
+                fb_event_tx,
+                fb_dedup,
+                fb_notifier,
+                fb_base_fee,
+                fb_block_num,
+                fb_metrics,
+            )
+            .await;
+        });
+    }
+
+    // 4.2 可选启动额外冗余 WS 竞速流（EXTRA_WS_RPCS），多节点并行取最快 200ms 日志
+    for extra_ws in &cfg.extra_ws_rpc_urls {
+        let r_url = extra_ws.clone();
+        let r_store = Arc::clone(&store);
+        let r_event_tx = event_tx.clone();
+        let r_flush_tx = block_flush_tx.clone();
+        let r_dedup = log_dedup.clone();
+        let r_base_fee = Arc::clone(&gas_price_wei);
+        let r_block_num = Arc::clone(&latest_block_number);
+        let r_metrics = Arc::clone(&metrics);
+        tokio::spawn(async move {
+            run_extra_ws_race_loop(
+                r_url,
+                r_store,
+                r_event_tx,
+                r_flush_tx,
+                r_dedup,
+                r_base_fee,
+                r_block_num,
+                r_metrics,
+            )
+            .await;
+        });
+    }
+
+    // 5. 启动引擎 B：UniswapX Base 用户意图订单流轮询循环（自动共享动态发现的代币白名单）
     let (intent_tx, mut intent_rx) = mpsc::channel::<IntentPollBatch>(64);
     if cfg.enable_intents {
-        match UniswapXClient::new(cfg.uniswapx_api_url.clone(), cfg.chain_id, allowed_tokens) {
+        match UniswapXClient::with_shared_allowed_tokens(
+            cfg.uniswapx_api_url.clone(),
+            cfg.chain_id,
+            Arc::clone(&shared_allowed_tokens),
+        ) {
             Ok(client) => {
                 let interval_ms = cfg.intent_poll_interval_ms;
                 tokio::spawn(async move {
@@ -1912,6 +2109,7 @@ async fn main() -> Result<()> {
             Arc::clone(&gas_price_wei),
             Arc::clone(&in_flight_txs),
             pool_release_tx.clone(),
+            fb_receipt_notifier.clone(),
             journal.clone(),
             alerts.clone(),
             Arc::clone(&metrics),
@@ -1926,7 +2124,7 @@ async fn main() -> Result<()> {
     let intent_sem = Arc::new(Semaphore::new(4));
     let tick_refresh_sem = Arc::new(Semaphore::new(2));
     let aero_fee_sem = Arc::new(Semaphore::new(2));
-    let mut in_flight_pools: HashMap<Address, usize> = HashMap::new();
+    let mut in_flight_pools: HashMap<Address, InFlightPoolLock> = HashMap::new();
     let mut tick_refresh_cooldown: HashMap<Address, Instant> = HashMap::new();
     let mut aero_fee_cooldown: HashMap<Address, Instant> = HashMap::new();
     let mut latest_seen_block: u64 = 0;
@@ -1977,13 +2175,14 @@ async fn main() -> Result<()> {
                 break;
             }
 
-            // ---------- 分支 A：DEX 池子价格变动 -> 同块自适应静默排空 + 纯内存微秒求解 + 异步核验 ----------
+            // ---------- 分支 A：DEX 池子价格变动 -> 同块自适应/即时冲刷排空 + 纯内存微秒求解 + 异步核验 ----------
             Some(ev) = event_rx.recv() => {
                 let quiet_window = Duration::from_millis(cfg.block_drain_quiet_ms);
                 let max_wait = Duration::from_millis(cfg.block_drain_max_ms);
                 let drained = drain_block_event_batch(
                     ev,
                     &mut event_rx,
+                    &mut block_flush_rx,
                     &mut latest_seen_block,
                     quiet_window,
                     max_wait,
@@ -1999,6 +2198,7 @@ async fn main() -> Result<()> {
 
                 let batch_pools = drained.batch_pools;
                 let batch_block = drained.batch_block;
+                let from_flashblock = drained.from_flashblock;
                 let latest_received_at = drained.latest_received_at;
 
                 if batch_pools.is_empty() {
@@ -2020,7 +2220,7 @@ async fn main() -> Result<()> {
                 let graph_arc = Arc::clone(&*arb_graph.read().await);
                 let store_snapshot = Arc::new(store.read().await.clone());
                 let opt_snapshot = Arc::clone(&store_snapshot);
-                let batch_pools_for_opt = batch_pools;
+                let batch_pools_for_opt = batch_pools.clone();
                 let (evaluated_count, v3_refresh_list, aero_cl_moved_pools, top_opps) = tokio::task::spawn_blocking(
                     move || {
                         let affected =
@@ -2038,6 +2238,7 @@ async fn main() -> Result<()> {
                                     refreshes.push((
                                         v3.protocol,
                                         v3.address,
+                                        v3.v4_pool_id,
                                         v3.tick_spacing,
                                         v3.tick,
                                     ));
@@ -2134,8 +2335,8 @@ async fn main() -> Result<()> {
                     }
                 }
 
-                // 3. 若 V3 / Aerodrome Slipstream 价格接近或越出已加载 Tick 窗口，后台异步热补拉（带每池 30s 冷却）
-                for (proto, pool_addr, tick_spacing, cur_tick) in v3_refresh_list {
+                // 3. 若 V3 / Aerodrome Slipstream / Uniswap V4 价格接近或越出已加载 Tick 窗口，后台异步热补拉（带每池 30s 冷却）
+                for (proto, pool_addr, v4_pool_id, tick_spacing, cur_tick) in v3_refresh_list {
                     let cooled_down = tick_refresh_cooldown
                         .get(&pool_addr)
                         .map(|t| t.elapsed() >= Duration::from_secs(V3_TICK_REFRESH_COOLDOWN_SECS))
@@ -2149,6 +2350,7 @@ async fn main() -> Result<()> {
                             Arc::clone(&store),
                             proto,
                             pool_addr,
+                            v4_pool_id,
                             tick_spacing,
                             cur_tick,
                         );
@@ -2162,13 +2364,21 @@ async fn main() -> Result<()> {
                 // 4. 对本批筛选出的 Top-K 不冲突机会记录统计：
                 //    - 实盘且命中 >=2 条不冲突机会时，合并为单笔原子 `executeBatchArb` 交易摊薄 Gas 与 L1 Data Fee；
                 //    - 单条机会或 Shadow 模式走常规单路径核验/执行。
+                let allow_newer_block_bypass = executor_client
+                    .as_ref()
+                    .is_some_and(|c| c.has_idle_signer(SignerLane::DexArb));
                 let mut actionable_opps: Vec<(Vec<Address>, ArbOpportunity)> = Vec::new();
                 for opp in top_opps {
                     shadow.record_opportunity(&opp, cfg.min_profit_wei, batch_block);
                     if opp.net_profit_wei >= cfg.min_profit_wei {
                         let route_key: Vec<Address> =
                             opp.hops.iter().map(|h| h.pool_address).collect();
-                        if has_inflight_pool(&in_flight_pools, &route_key) {
+                        if is_pool_locked_for_block(
+                            &in_flight_pools,
+                            &route_key,
+                            batch_block,
+                            allow_newer_block_bypass,
+                        ) {
                             shadow.record_inflight_skip();
                             continue;
                         }
@@ -2182,7 +2392,12 @@ async fn main() -> Result<()> {
                             .iter()
                             .flat_map(|(k, _)| k.iter().copied())
                             .collect();
-                        if has_inflight_pool(&in_flight_pools, &batch_key) {
+                        if is_pool_locked_for_block(
+                            &in_flight_pools,
+                            &batch_key,
+                            batch_block,
+                            allow_newer_block_bypass,
+                        ) {
                             shadow.record_inflight_skip();
                         } else {
                             let trigger_pool = actionable_opps[0].1.hops[0].pool_address;
@@ -2199,6 +2414,7 @@ async fn main() -> Result<()> {
                                 batch_key.clone(),
                                 trigger_pool,
                                 batch_block,
+                                from_flashblock,
                                 drained.events_merged,
                                 latest_received_at,
                                 after_opt,
@@ -2210,7 +2426,7 @@ async fn main() -> Result<()> {
                                 opps,
                             );
                             if dispatched {
-                                acquire_inflight_pools(&mut in_flight_pools, &batch_key);
+                                acquire_inflight_pools(&mut in_flight_pools, &batch_key, batch_block);
                             } else {
                                 shadow.record_inflight_skip();
                             }
@@ -2220,7 +2436,13 @@ async fn main() -> Result<()> {
                 }
 
                 for (route_key, opp) in actionable_opps {
-                    let trigger_pool = opp.hops[0].pool_address;
+                    // 优先将本批真实发生价格异动的池子作为合约 stateGuard 校验锚点（同行抢跑的第一目标池）
+                    let trigger_pool = opp
+                        .hops
+                        .iter()
+                        .find(|h| batch_pools.contains(&h.pool_address))
+                        .map(|h| h.pool_address)
+                        .unwrap_or(opp.hops[0].pool_address);
                     let dispatched = spawn_arb_verify_and_exec(
                         http_provider.clone(),
                         Arc::clone(&verify_sem),
@@ -2236,6 +2458,7 @@ async fn main() -> Result<()> {
                         route_key.clone(),
                         trigger_pool,
                         batch_block,
+                        from_flashblock,
                         drained.events_merged,
                         latest_received_at,
                         after_opt,
@@ -2249,7 +2472,7 @@ async fn main() -> Result<()> {
                     );
 
                     if dispatched {
-                        acquire_inflight_pools(&mut in_flight_pools, &route_key);
+                        acquire_inflight_pools(&mut in_flight_pools, &route_key, batch_block);
                     } else {
                         shadow.record_inflight_skip();
                     }
@@ -2343,7 +2566,8 @@ async fn main() -> Result<()> {
                         plan,
                     );
                     if dispatched {
-                        acquire_inflight_pools(&mut in_flight_pools, &intent_pools);
+                        let cur_blk_opt = (cur_blk > 0).then_some(cur_blk);
+                        acquire_inflight_pools(&mut in_flight_pools, &intent_pools, cur_blk_opt);
                     } else {
                         warn!(
                             order_hash = %order.order_hash,
@@ -2527,7 +2751,7 @@ mod tests {
 
     #[test]
     fn test_pool_level_inflight_lock_blocks_single_vs_batch_overlap() {
-        let mut inflight: HashMap<Address, usize> = HashMap::new();
+        let mut inflight: HashMap<Address, InFlightPoolLock> = HashMap::new();
         let p_a = address!("000000000000000000000000000000000000000a");
         let p_b = address!("000000000000000000000000000000000000000b");
         let p_c = address!("000000000000000000000000000000000000000c");
@@ -2537,9 +2761,13 @@ mod tests {
         let single_overlap = vec![p_a, p_b];
         let single_disjoint = vec![address!("000000000000000000000000000000000000000e")];
 
-        acquire_inflight_pools(&mut inflight, &batch);
+        acquire_inflight_pools(&mut inflight, &batch, Some(100));
         assert!(has_inflight_pool(&inflight, &single_overlap));
         assert!(!has_inflight_pool(&inflight, &single_disjoint));
+        // 同块（100）即使有空闲 EOA 也必须拦截防重发；严格新块（101）有空闲 EOA 时允许立刻放行
+        assert!(is_pool_locked_for_block(&inflight, &single_overlap, Some(100), true));
+        assert!(is_pool_locked_for_block(&inflight, &single_overlap, Some(101), false));
+        assert!(!is_pool_locked_for_block(&inflight, &single_overlap, Some(101), true));
 
         release_inflight_pools(&mut inflight, &batch);
         assert!(!has_inflight_pool(&inflight, &single_overlap));
@@ -2549,6 +2777,7 @@ mod tests {
     #[tokio::test]
     async fn test_adaptive_quiet_window_merges_same_block_burst_and_exits_promptly() {
         let (tx, mut rx) = mpsc::channel::<PoolUpdateEvent>(16);
+        let (_flush_tx, mut flush_rx) = watch::channel(0u64);
         let p1 = address!("00000000000000000000000000000000000000a1");
         let p2 = address!("00000000000000000000000000000000000000a2");
         let p3 = address!("00000000000000000000000000000000000000a3");
@@ -2559,6 +2788,8 @@ mod tests {
             block_number: Some(blk),
             tx_hash: None,
             is_reorg: false,
+            flush_immediately: false,
+            is_flashblock: false,
             received_at: Instant::now(),
         };
 
@@ -2577,6 +2808,7 @@ mod tests {
         let drained = drain_block_event_batch(
             make_ev(p1, 100),
             &mut rx,
+            &mut flush_rx,
             &mut latest_seen,
             Duration::from_millis(20),
             Duration::from_millis(120),
@@ -2594,6 +2826,44 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(100),
             "expected prompt exit after quiet window, took {:?}",
+            elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn test_flashblock_immediate_flush_bypasses_quiet_window() {
+        let (_tx, mut rx) = mpsc::channel::<PoolUpdateEvent>(16);
+        let (_flush_tx, mut flush_rx) = watch::channel(0u64);
+        let p1 = address!("00000000000000000000000000000000000000b1");
+        let ev = PoolUpdateEvent {
+            pool_address: p1,
+            protocol: DexProtocol::UniswapV4,
+            block_number: Some(200),
+            tx_hash: None,
+            is_reorg: false,
+            flush_immediately: true,
+            is_flashblock: true,
+            received_at: Instant::now(),
+        };
+
+        let mut latest_seen = 0u64;
+        let t0 = Instant::now();
+        let drained = drain_block_event_batch(
+            ev,
+            &mut rx,
+            &mut flush_rx,
+            &mut latest_seen,
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+        )
+        .await;
+        let elapsed = t0.elapsed();
+
+        assert_eq!(drained.batch_block, Some(200));
+        assert!(drained.batch_pools.contains(&p1));
+        assert!(
+            elapsed < Duration::from_millis(15),
+            "Flashblock immediate flush must bypass quiet_window(50ms), took {:?}",
             elapsed
         );
     }

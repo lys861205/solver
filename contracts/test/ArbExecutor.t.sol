@@ -4,6 +4,7 @@ pragma solidity ^0.8.28;
 import {
     ArbExecutor,
     IERC20,
+    IPoolManager,
     IReactor,
     IUniswapV2Pair,
     IUniswapV3Pool,
@@ -11,7 +12,9 @@ import {
     OrderInfo,
     OutputToken,
     ResolvedOrder,
-    SignedOrder
+    SignedOrder,
+    V4PoolKey,
+    V4SwapParams
 } from "../src/ArbExecutor.sol";
 
 interface Vm {
@@ -29,6 +32,10 @@ contract MockERC20 is IERC20 {
 
     function mint(address to, uint256 amount) external {
         balanceOf[to] += amount;
+    }
+
+    function deposit() external payable {
+        balanceOf[msg.sender] += msg.value;
     }
 
     function withdraw(uint256 wad) external {
@@ -211,11 +218,26 @@ contract MockUniV3Pool is IUniswapV3Pool {
     address public override token1;
     /// rateBps: 1 token0 = rateBps / 10000 token1
     uint256 public rateBps;
+    /// 可选用于测试入口状态断言的模拟 sqrtPriceX96（0 时由 slot0 返回默认 2^96）
+    uint160 public mockSqrtPriceX96;
 
     constructor(address _t0, address _t1, uint256 _rateBps) {
         token0 = _t0;
         token1 = _t1;
         rateBps = _rateBps;
+    }
+
+    function setMockSqrtPriceX96(uint160 _sp) external {
+        mockSqrtPriceX96 = _sp;
+    }
+
+    function slot0()
+        external
+        view
+        returns (uint160 sqrtPriceX96, int24 tick, uint16, uint16, uint16, uint8, bool)
+    {
+        uint160 sp = mockSqrtPriceX96 == 0 ? uint160(1 << 96) : mockSqrtPriceX96;
+        return (sp, 0, 0, 0, 0, 0, true);
     }
 
     function swap(
@@ -225,13 +247,26 @@ contract MockUniV3Pool is IUniswapV3Pool {
         uint160,
         bytes calldata data
     ) external override returns (int256 amount0, int256 amount1) {
-        require(amountSpecified > 0, "V3: exactIn only");
-        uint256 amountIn = uint256(amountSpecified);
-        // 0.05% fee
-        uint256 amountInAfterFee = (amountIn * 9995) / 10_000;
+        require(amountSpecified != 0, "V3: zero amount");
+        uint256 amountIn;
+        uint256 amountOut;
+        if (amountSpecified > 0) {
+            amountIn = uint256(amountSpecified);
+            // 0.05% fee
+            uint256 amountInAfterFee = (amountIn * 9995) / 10_000;
+            amountOut = zeroForOne
+                ? (amountInAfterFee * rateBps) / 10_000
+                : (amountInAfterFee * 10_000) / rateBps;
+        } else {
+            // exactOutput 模式：按 0.05% 手续费向上取整计算应付 amountIn
+            amountOut = uint256(-amountSpecified);
+            uint256 amountInBeforeFee = zeroForOne
+                ? (amountOut * 10_000 + rateBps - 1) / rateBps
+                : (amountOut * rateBps + 10_000 - 1) / 10_000;
+            amountIn = (amountInBeforeFee * 10_000 + 9994) / 9995;
+        }
 
         if (zeroForOne) {
-            uint256 amountOut = (amountInAfterFee * rateBps) / 10_000;
             IERC20(token1).transfer(recipient, amountOut);
             amount0 = int256(amountIn);
             amount1 = -int256(amountOut);
@@ -239,7 +274,6 @@ contract MockUniV3Pool is IUniswapV3Pool {
             ArbExecutor(payable(msg.sender)).uniswapV3SwapCallback(amount0, amount1, data);
             require(IERC20(token0).balanceOf(address(this)) >= balBefore + amountIn, "V3: IIA");
         } else {
-            uint256 amountOut = (amountInAfterFee * 10_000) / rateBps;
             IERC20(token0).transfer(recipient, amountOut);
             amount0 = -int256(amountOut);
             amount1 = int256(amountIn);
@@ -1272,6 +1306,483 @@ contract ArbExecutorTest {
         vm.prank(secondaryBot);
         vm.expectRevert(ArbExecutor.Unauthorized.selector);
         executor.executeArbPacked(address(weth), packed, 1 ether, 0.01 ether, 0);
+    }
+
+    function _packV4Meta(uint24 fee, int24 tickSpacing, bool isNative0)
+        internal
+        pure
+        returns (address)
+    {
+        uint24 tsRaw = uint24(tickSpacing);
+        uint160 raw = (uint160(fee) << 136)
+            | (uint160(tsRaw) << 112)
+            | (uint160(isNative0 ? 1 : 0) << 104);
+        return address(raw);
+    }
+
+    function testZeroCapitalPackedV4ToV3FlashSwapArb() public {
+        MockV4PoolManager pm = new MockV4PoolManager();
+        executor.setV4PoolManager(address(pm));
+
+        // V4 ERC20/ERC20 池：1 WETH = 1.08 USDC（fee=500, ts=10）
+        V4PoolKey memory key = V4PoolKey({
+            currency0: address(weth),
+            currency1: address(usdc),
+            fee: 500,
+            tickSpacing: 10,
+            hooks: address(0)
+        });
+        pm.setPoolRate(key, 10_800);
+        weth.mint(address(pm), 100 ether);
+        usdc.mint(address(pm), 108 ether);
+
+        // V3 池：1 WETH = 1.00 USDC
+        MockUniV3Pool v3 = new MockUniV3Pool(address(weth), address(usdc), 10_000);
+        weth.mint(address(v3), 100 ether);
+        usdc.mint(address(v3), 100 ether);
+
+        bytes memory packed = bytes.concat(
+            _packStep(_packV4Meta(500, 10, false), 3, true, address(usdc)),
+            _packStep(address(v3), 1, false, address(weth))
+        );
+
+        uint256 profit = executor.executeArbPacked(
+            address(weth), packed, 1 ether, 0.01 ether, uint64(block.number + 2)
+        );
+        require(profit > 0.05 ether, "expected >0.05 ETH profit from V4->V3");
+        require(weth.balanceOf(address(executor)) == profit, "V4->V3 profit balance mismatch");
+    }
+
+    function testZeroCapitalPackedV2ToV4NativeEthArb() public {
+        MockV4PoolManager pm = new MockV4PoolManager();
+        executor.setV4PoolManager(address(pm));
+        vm.deal(address(pm), 100 ether);
+        vm.deal(address(weth), 100 ether);
+
+        // V2 池：100 WETH / 108 USDC（1 WETH -> ~1.07 USDC）
+        MockUniV2Pair v2 = new MockUniV2Pair(address(weth), address(usdc));
+        weth.mint(address(v2), 100 ether);
+        usdc.mint(address(v2), 108 ether);
+        v2.sync();
+
+        // V4 原生 ETH / USDC 池（currency0 = address(0), 1 ETH = 1.00 USDC）
+        V4PoolKey memory key = V4PoolKey({
+            currency0: address(0),
+            currency1: address(usdc),
+            fee: 500,
+            tickSpacing: 10,
+            hooks: address(0)
+        });
+        pm.setPoolRate(key, 10_000);
+        usdc.mint(address(pm), 100 ether);
+
+        bytes memory packed = bytes.concat(
+            _packStep(address(v2), 0, true, address(usdc)),
+            _packStep(_packV4Meta(500, 10, true), 3, false, address(weth))
+        );
+
+        uint256 profit = executor.executeArbPacked(
+            address(weth), packed, 1 ether, 0.01 ether, uint64(block.number + 2)
+        );
+        require(profit > 0.05 ether, "expected >0.05 ETH profit from V2->V4(native ETH)");
+        require(weth.balanceOf(address(executor)) == profit, "V2->V4 native profit mismatch");
+    }
+
+    function testZeroCapitalPackedV4NativeEthToV4Arb() public {
+        MockV4PoolManager pm = new MockV4PoolManager();
+        executor.setV4PoolManager(address(pm));
+        vm.deal(address(pm), 100 ether);
+        vm.deal(address(weth), 100 ether);
+
+        // V4 池 1（Native ETH / USDC, fee=500, ts=10）：1 ETH = 1.08 USDC
+        V4PoolKey memory key1 = V4PoolKey({
+            currency0: address(0),
+            currency1: address(usdc),
+            fee: 500,
+            tickSpacing: 10,
+            hooks: address(0)
+        });
+        pm.setPoolRate(key1, 10_800);
+
+        // V4 池 2（Native ETH / USDC, fee=3000, ts=60）：1 ETH = 1.00 USDC
+        V4PoolKey memory key2 = V4PoolKey({
+            currency0: address(0),
+            currency1: address(usdc),
+            fee: 3000,
+            tickSpacing: 60,
+            hooks: address(0)
+        });
+        pm.setPoolRate(key2, 10_000);
+        usdc.mint(address(pm), 200 ether);
+
+        // 2 跳纯 V4（验证同次 unlock 上下文复用，不触发嵌套 AlreadyUnlocked）
+        bytes memory packed = bytes.concat(
+            _packStep(_packV4Meta(500, 10, true), 3, true, address(usdc)),
+            _packStep(_packV4Meta(3000, 60, true), 3, false, address(weth))
+        );
+
+        uint256 profit = executor.executeArbPacked(
+            address(weth), packed, 1 ether, 0.01 ether, uint64(block.number + 2)
+        );
+        require(profit > 0.05 ether, "expected >0.05 ETH profit from V4->V4");
+        require(weth.balanceOf(address(executor)) == profit, "V4->V4 profit mismatch");
+    }
+
+    function testZeroCapitalUniswapXPackedViaV4NativeEth() public {
+        MockV4PoolManager pm = new MockV4PoolManager();
+        executor.setV4PoolManager(address(pm));
+        vm.deal(address(pm), 100 ether);
+        vm.deal(address(weth), 100 ether);
+
+        MockPriorityOrderReactor reactor = new MockPriorityOrderReactor();
+        executor.setAllowedReactor(address(reactor), true);
+        address swapper = address(0x5A14);
+
+        V4PoolKey memory key = V4PoolKey({
+            currency0: address(0),
+            currency1: address(usdc),
+            fee: 500,
+            tickSpacing: 10,
+            hooks: address(0)
+        });
+        pm.setPoolRate(key, 10_000);
+        usdc.mint(address(pm), 100 ether);
+
+        usdc.mint(swapper, 1 ether);
+        vm.prank(swapper);
+        usdc.approve(address(reactor), 1 ether);
+
+        SignedOrder memory signed = SignedOrder({
+            order: abi.encode(swapper, address(usdc), uint256(1 ether), address(0), uint256(0.95 ether)),
+            sig: hex"1234"
+        });
+
+        bytes memory packed = _packStep(_packV4Meta(500, 10, true), 3, false, address(weth));
+        uint256 swapperEthBefore = swapper.balance;
+        uint256 profit =
+            executor.fillUniswapXPacked(address(reactor), signed, packed, 0.01 ether, 0);
+        require(profit > 0.03 ether, "expected >0.03 WETH profit via V4 intent fill");
+        require(swapper.balance - swapperEthBefore == 0.95 ether, "swapper ETH output mismatch");
+    }
+
+    function testRevertSpoofedV4UnlockCallback() public {
+        vm.prank(address(0xBAD));
+        vm.expectRevert(ArbExecutor.InvalidCallback.selector);
+        executor.unlockCallback("");
+    }
+
+    function testZeroCapitalPackedV3NestedTwoHopBeatsStandardGas() public {
+        // PoolA: 1 WETH = 1.08 USDC；PoolB: 1 WETH = 1.00 USDC
+        MockUniV3Pool poolA = new MockUniV3Pool(address(weth), address(usdc), 10_800);
+        MockUniV3Pool poolB = new MockUniV3Pool(address(weth), address(usdc), 10_000);
+        weth.mint(address(poolA), 200 ether);
+        usdc.mint(address(poolA), 200 ether);
+        weth.mint(address(poolB), 200 ether);
+        usdc.mint(address(poolB), 200 ether);
+
+        // 1 WETH -> PoolA 产出 1.07946 USDC -> PoolB 产出 ~1.07892 WETH
+        uint256 hop1Usdc = ((1 ether * 9995) / 10_000 * 10_800) / 10_000;
+
+        bytes memory packedStd = bytes.concat(
+            _packStep(address(poolA), 1, true, address(usdc)),
+            _packStep(address(poolB), 1, false, address(weth))
+        );
+        // 逆序嵌套：[PoolB(末跳 USDC->WETH) | PoolA(首跳 WETH->USDC)]
+        bytes memory packedNested = bytes.concat(
+            _packStep(address(poolB), 4, false, address(weth)),
+            _packStep(address(poolA), 4, true, address(usdc))
+        );
+
+        // 先各自预热存储槽（消除冷写干扰），再对比稳态执行 Gas
+        executor.executeArbPacked(address(weth), packedStd, 1 ether, 0.01 ether, 0);
+        executor.executeArbPacked(address(weth), packedNested, hop1Usdc, 0.01 ether, 0);
+
+        uint256 g0 = gasleft();
+        uint256 profitStd =
+            executor.executeArbPacked(address(weth), packedStd, 1 ether, 0.01 ether, 0);
+        uint256 gasStd = g0 - gasleft();
+
+        uint256 g1 = gasleft();
+        uint256 profitNested =
+            executor.executeArbPacked(address(weth), packedNested, hop1Usdc, 0.01 ether, 0);
+        uint256 gasNested = g1 - gasleft();
+
+        require(profitNested > 0.07 ether, "expected >0.07 WETH profit from V3 nested");
+        // exactOutput 向上取整至多差 1~2 wei
+        uint256 diff = profitStd > profitNested ? profitStd - profitNested : profitNested - profitStd;
+        require(diff <= 10, "nested profit should match standard V3->V3");
+        require(gasNested + 5000 < gasStd, "V3 nested should save significant gas over standard");
+        require(usdc.balanceOf(address(executor)) == 0, "executor should never hold intermediate USDC");
+    }
+
+    function testZeroCapitalPackedV3NestedThreeHopArb() public {
+        // 3 跳纯 V3 环路：WETH -> USDC (1.06) -> cbBTC (1.04) -> WETH (1.00)
+        MockUniV3Pool poolA = new MockUniV3Pool(address(weth), address(usdc), 10_600);
+        MockUniV3Pool poolB = new MockUniV3Pool(address(usdc), address(cbbtc), 10_400);
+        MockUniV3Pool poolC = new MockUniV3Pool(address(cbbtc), address(weth), 10_000);
+
+        weth.mint(address(poolA), 100 ether);
+        usdc.mint(address(poolA), 100 ether);
+        usdc.mint(address(poolB), 100 ether);
+        cbbtc.mint(address(poolB), 100 ether);
+        cbbtc.mint(address(poolC), 100 ether);
+        weth.mint(address(poolC), 100 ether);
+
+        // 逆序嵌套：[PoolC(cbBTC->WETH) | PoolB(USDC->cbBTC) | PoolA(WETH->USDC)]
+        bytes memory packedNested3 = bytes.concat(
+            _packStep(address(poolC), 4, true, address(weth)),
+            _packStep(address(poolB), 4, true, address(cbbtc)),
+            _packStep(address(poolA), 4, true, address(usdc))
+        );
+
+        uint256 lastHopCbbtcIn = 1.1 ether;
+        uint256 profit = executor.executeArbPacked(
+            address(weth), packedNested3, lastHopCbbtcIn, 0.05 ether, uint64(block.number + 2)
+        );
+        require(profit > 0.08 ether, "expected >0.08 WETH profit from 3-hop V3 nested");
+        require(weth.balanceOf(address(executor)) == profit, "3-hop WETH profit mismatch");
+        require(usdc.balanceOf(address(executor)) == 0, "intermediate USDC must bypass executor");
+        require(cbbtc.balanceOf(address(executor)) == 0, "intermediate cbBTC must bypass executor");
+    }
+
+    function testRevertV3NestedFakeOuterPoolCannotDrainContract() public {
+        // 预先在合约存入 10 WETH 沉睡利润，确保恶意最外层假池无法伪造负 delta 骗取内层付款
+        weth.mint(address(executor), 10 ether);
+        EvilFakeV3Pool fakeOuter = new EvilFakeV3Pool(address(usdc), address(weth), false);
+        MockUniV3Pool realInner = new MockUniV3Pool(address(weth), address(usdc), 10_000);
+        weth.mint(address(realInner), 100 ether);
+        usdc.mint(address(realInner), 100 ether);
+
+        bytes memory packed = bytes.concat(
+            _packStep(address(fakeOuter), 4, true, address(weth)),
+            _packStep(address(realInner), 4, true, address(usdc))
+        );
+
+        vm.expectRevert(ArbExecutor.InvalidCallback.selector);
+        executor.executeArbPacked(address(weth), packed, 1 ether, 0, 0);
+        require(weth.balanceOf(address(executor)) == 10 ether, "dormant WETH must stay intact");
+    }
+
+    function testZeroCapitalBatchArbPackedWithV3Nested() public {
+        MockUniV3Pool poolA = new MockUniV3Pool(address(weth), address(usdc), 10_800);
+        MockUniV3Pool poolB = new MockUniV3Pool(address(weth), address(usdc), 10_000);
+        weth.mint(address(poolA), 100 ether);
+        usdc.mint(address(poolA), 100 ether);
+        weth.mint(address(poolB), 100 ether);
+        usdc.mint(address(poolB), 100 ether);
+
+        bytes memory packedNested = bytes.concat(
+            _packStep(address(poolB), 4, false, address(weth)),
+            _packStep(address(poolA), 4, true, address(usdc))
+        );
+
+        ArbExecutor.PackedArbParams[] memory items = new ArbExecutor.PackedArbParams[](1);
+        items[0] = ArbExecutor.PackedArbParams({
+            baseToken: address(weth),
+            packedSteps: packedNested,
+            amountIn: 1.07 ether,
+            minProfit: 0.01 ether,
+            ethRateWad: 1e18
+        });
+
+        uint256[] memory profits =
+            executor.executeBatchArbPacked(items, 0.01 ether, uint64(block.number + 2));
+        require(profits.length == 1, "expected 1 batch nested result");
+        require(profits[0] > 0.05 ether, "expected >0.05 WETH profit in batch nested");
+        require(weth.balanceOf(address(executor)) == profits[0], "batch nested WETH mismatch");
+    }
+
+    function testExecuteArbPackedGuardedV3EarlyAbortSavesGas() public {
+        MockUniV3Pool poolA = new MockUniV3Pool(address(weth), address(usdc), 10_800);
+        MockUniV3Pool poolB = new MockUniV3Pool(address(weth), address(usdc), 10_000);
+        weth.mint(address(poolA), 100 ether);
+        usdc.mint(address(poolA), 100 ether);
+        weth.mint(address(poolB), 100 ether);
+        usdc.mint(address(poolB), 100 ether);
+
+        // 设定 poolA 当前 sqrtPriceX96 = 1.04 * 2^96（模拟巨鲸拉高价格后的待搬砖状态）
+        uint160 initialSp = uint160((uint256(1) << 96) * 104 / 100);
+        uint160 limitSp = uint160((uint256(1) << 96) * 102 / 100);
+        poolA.setMockSqrtPriceX96(initialSp);
+
+        // 纯 V3 逆序嵌套：step[0]=poolB, step[1]=poolA（zeroForOne=true -> guardType=1 GTE, stepIdx=1）
+        bytes memory packedNested = bytes.concat(
+            _packStep(address(poolB), 4, false, address(weth)),
+            _packStep(address(poolA), 4, true, address(usdc))
+        );
+        uint256 v3Guard = (uint256(1) << 248) | (uint256(1) << 240) | uint256(limitSp);
+
+        // 1. 价格尚未被抢跑（1.04 >= 1.02）：前置断言放行并正常盈利
+        uint256 profit = executor.executeArbPackedGuarded(
+            address(weth), packedNested, 1.07 ether, 0.01 ether, uint64(block.number + 2), v3Guard
+        );
+        require(profit > 0.05 ether, "guarded V3 arb should succeed when price valid");
+
+        // 2. 模拟同行抢跑把 poolA 价格打回 1.00 * 2^96（< 1.02）：入口直接 Revert StateStale 且大幅省气
+        poolA.setMockSqrtPriceX96(uint160(1 << 96));
+
+        uint256 gasBeforeGuarded = gasleft();
+        (bool okGuarded, bytes memory retGuarded) = address(executor).call(
+            abi.encodeWithSelector(
+                ArbExecutor.executeArbPackedGuarded.selector,
+                address(weth),
+                packedNested,
+                1.07 ether,
+                10 ether, // 强制使无保护路径也会在末跳失败
+                uint64(block.number + 2),
+                v3Guard
+            )
+        );
+        uint256 gasGuarded = gasBeforeGuarded - gasleft();
+        require(!okGuarded, "guarded call must revert when stale");
+        require(
+            retGuarded.length >= 4 && bytes4(retGuarded) == ArbExecutor.StateStale.selector,
+            "expected StateStale selector"
+        );
+
+        uint256 gasBeforeFull = gasleft();
+        (bool okFull,) = address(executor).call(
+            abi.encodeWithSelector(
+                ArbExecutor.executeArbPacked.selector,
+                address(weth),
+                packedNested,
+                1.07 ether,
+                10 ether,
+                uint64(block.number + 2)
+            )
+        );
+        uint256 gasFull = gasBeforeFull - gasleft();
+        require(!okFull, "full call must revert on insufficient profit");
+        require(gasGuarded * 2 < gasFull, "early abort must save >50% execution gas vs full revert");
+    }
+
+    function testExecuteArbPackedGuardedV2RatioPassesAndAbortsOnFrontrun() public {
+        MockUniV2Pair v2 = new MockUniV2Pair(address(weth), address(usdc));
+        weth.mint(address(v2), 100 ether);
+        usdc.mint(address(v2), 108 ether);
+        v2.sync();
+
+        MockUniV3Pool v3 = new MockUniV3Pool(address(weth), address(usdc), 10_000);
+        weth.mint(address(v3), 100 ether);
+        usdc.mint(address(v3), 100 ether);
+
+        // step[0]=v2 (zeroForOne=true, 要求 r1/r0 >= 105/100), step[1]=v3
+        bytes memory packed = bytes.concat(
+            _packStep(address(v2), 0, true, address(usdc)),
+            _packStep(address(v3), 1, false, address(weth))
+        );
+        uint256 v2Guard =
+            (uint256(3) << 248) | (uint256(0) << 240) | (uint256(105) << 120) | uint256(100);
+
+        // 1. r1/r0 = 108/100 >= 105/100 -> 通过并盈利
+        uint256 profit = executor.executeArbPackedGuarded(
+            address(weth), packed, 1 ether, 0.01 ether, uint64(block.number + 2), v2Guard
+        );
+        require(profit > 0.01 ether, "guarded V2 arb should succeed when ratio >= 1.05");
+
+        // 2. 模拟同行抢跑把 v2 储备打平到 105 WETH / 103 USDC (r1/r0 < 1.05) -> 立即 StateStale 早退
+        weth.mint(address(v2), 10 ether);
+        v2.sync();
+        vm.expectRevert(ArbExecutor.StateStale.selector);
+        executor.executeArbPackedGuarded(
+            address(weth), packed, 1 ether, 0.01 ether, uint64(block.number + 2), v2Guard
+        );
+    }
+}
+
+/// @notice 遵循 Uniswap V4 Flash Accounting（unlock/swap/sync/settle/take + 净敞口归零校验）的测试 PoolManager
+contract MockV4PoolManager is IPoolManager {
+    bool private _unlocked;
+    mapping(bytes32 => uint256) public poolRateBps;
+    mapping(address => int256) public deltas;
+    address[] private _touched;
+    address private _syncedCurrency;
+    uint256 private _syncedBalance;
+
+    receive() external payable {}
+
+    function setPoolRate(V4PoolKey calldata key, uint256 rateBps) external {
+        bytes32 id = keccak256(abi.encode(key));
+        poolRateBps[id] = rateBps;
+    }
+
+    function unlock(bytes calldata data) external override returns (bytes memory result) {
+        require(!_unlocked, "V4: AlreadyUnlocked");
+        _unlocked = true;
+        delete _touched;
+        result = ArbExecutor(payable(msg.sender)).unlockCallback(data);
+        _unlocked = false;
+        require(deltas[address(0)] == 0, "V4: native delta not settled");
+        for (uint256 i = 0; i < _touched.length; i++) {
+            require(deltas[_touched[i]] == 0, "V4: currency delta not settled");
+        }
+    }
+
+    function swap(V4PoolKey memory key, V4SwapParams memory params, bytes calldata)
+        external
+        override
+        returns (int256 swapDelta)
+    {
+        require(_unlocked, "V4: ManagerLocked");
+        require(params.amountSpecified < 0, "V4Mock: exactIn only");
+        bytes32 id = keccak256(abi.encode(key));
+        uint256 rateBps = poolRateBps[id];
+        require(rateBps > 0, "V4Mock: pool not initialized");
+
+        uint256 amountIn = uint256(-params.amountSpecified);
+        uint256 feeDenom = 1_000_000;
+        uint256 amountInAfterFee = (amountIn * (feeDenom - key.fee)) / feeDenom;
+
+        int128 a0;
+        int128 a1;
+        if (params.zeroForOne) {
+            uint256 amountOut = (amountInAfterFee * rateBps) / 10_000;
+            a0 = -int128(int256(amountIn));
+            a1 = int128(int256(amountOut));
+        } else {
+            uint256 amountOut = (amountInAfterFee * 10_000) / rateBps;
+            a0 = int128(int256(amountOut));
+            a1 = -int128(int256(amountIn));
+        }
+
+        deltas[key.currency0] += int256(a0);
+        deltas[key.currency1] += int256(a1);
+        _touched.push(key.currency0);
+        _touched.push(key.currency1);
+        swapDelta = (int256(a0) << 128) | int256(uint256(uint128(a1)));
+    }
+
+    function sync(address currency) external override {
+        require(_unlocked, "V4: ManagerLocked");
+        _syncedCurrency = currency;
+        _syncedBalance = IERC20(currency).balanceOf(address(this));
+    }
+
+    function settle() external payable override returns (uint256 paid) {
+        require(_unlocked, "V4: ManagerLocked");
+        if (msg.value > 0) {
+            paid = msg.value;
+            deltas[address(0)] += int256(paid);
+        } else {
+            address currency = _syncedCurrency;
+            uint256 balNow = IERC20(currency).balanceOf(address(this));
+            require(balNow >= _syncedBalance, "V4: settle underflow");
+            paid = balNow - _syncedBalance;
+            deltas[currency] += int256(paid);
+            _syncedCurrency = address(0);
+            _syncedBalance = 0;
+        }
+    }
+
+    function take(address currency, address to, uint256 amount) external override {
+        require(_unlocked, "V4: ManagerLocked");
+        deltas[currency] -= int256(amount);
+        if (currency == address(0)) {
+            (bool ok,) = payable(to).call{value: amount}("");
+            require(ok, "V4: native take failed");
+        } else {
+            require(IERC20(currency).transfer(to, amount), "V4: ERC20 take failed");
+        }
     }
 }
 

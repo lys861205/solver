@@ -5,7 +5,7 @@ use alloy::primitives::{Address, U256};
 use anyhow::Result;
 
 pub use v2_pool::UniV2Pool;
-pub use v3_pool::UniV3Pool;
+pub use v3_pool::{UniV3Pool, V4PoolKey};
 
 /// 支持的 DEX 协议枚举
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -17,6 +17,7 @@ pub enum DexProtocol {
     AerodromeSlipstream,
     PancakeV3,
     SushiV3,
+    UniswapV4,
 }
 
 /// 统一池子抽象 Trait：屏蔽 V2 / V3 / 外部 DEX 差异，供套利图搜索与寻优层直接调用

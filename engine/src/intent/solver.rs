@@ -199,10 +199,16 @@ pub fn solve_intent_with_min_profit(
     } else if pf_cap <= baseline_pf || effective_bribe_bps == 0 {
         baseline_pf
     } else {
-        // 存在 mpsPerPriorityFeeWei 缩放：二分搜索满足 min_profit_wei 底线的最高可行出价 pf_max，再按高比例竞价
+        // 存在 mpsPerPriorityFeeWei 缩放：
+        // 1) 先按 Gas 预算推导数学严格上界 gas_pf_cap（Exact-In/Exact-Out 随 pf 升高 surplus 均单调不增）；
+        // 2) 最多迭代 64 轮直至 1 wei 精度（修复旧 28 轮在 500 gwei cap 下步长 ~1,862 wei 导致高斜率单归零出价的缺陷）。
+        let available_for_bribe = base_surplus_eth.saturating_sub(
+            base_gas_cost_wei.saturating_add(min_profit_wei),
+        );
+        let gas_pf_cap = u128::try_from(available_for_bribe / gas_units).unwrap_or(u128::MAX);
         let mut lo = baseline_pf;
-        let mut hi = pf_cap;
-        for _ in 0..28 {
+        let mut hi = pf_cap.min(gas_pf_cap.max(baseline_pf));
+        for _ in 0..64 {
             if hi <= lo.saturating_add(1) {
                 break;
             }
@@ -661,5 +667,50 @@ mod tests {
             plan_high.net_profit_eth_wei,
             min_profit
         );
+    }
+
+    #[test]
+    fn test_solve_intent_high_mps_with_500gwei_cap_does_not_underbid() {
+        let mut store = PoolStore::new();
+        let p_v3 = address!("0000000000000000000000000000000000000071");
+        store.upsert(DexPool::UniswapV3(UniV3Pool::new(
+            p_v3,
+            WETH,
+            USDC,
+            500,
+            10,
+            get_sqrt_ratio_at_tick(0).unwrap(),
+            0,
+            1_000_000_000_000_000_000_000u128,
+        )));
+
+        // ~1% 盈余 + mpsPerPriorityFeeWei = 200（每 1 wei 超额优先费改善 0.002%，盈亏平衡超额仅 ~500 wei）
+        // 旧 28 轮二分在 pf_cap=500 gwei 下最小步长 ~1,862 wei，会直接把 lo 卡死在 baseline_pf（0 溢价必输拍卖）。
+        let mut order = dummy_order(
+            USDC,
+            U256::from(1_000_000_000_000_000_000u128),
+            WETH,
+            U256::from(989_000_000_000_000_000u128),
+        );
+        order.baseline_priority_fee_wei = 1_000_000;
+        order.outputs[0].mps_per_priority_fee_wei = U256::from(200u64);
+
+        let plan = solve_intent_with_min_profit(
+            &store,
+            &order,
+            500_000_000_000u128, // 500 gwei 默认 cap
+            U256::from(5_000_000_000_000u128),
+            8800,
+            U256::from(100_000_000_000_000u128),
+        )
+        .expect("high-mps order must produce precise non-zero excess bid");
+
+        let excess = plan.priority_fee_wei.saturating_sub(order.baseline_priority_fee_wei);
+        assert!(
+            excess >= 350 && excess <= 600,
+            "expected precise ~450 wei excess bid under 500 gwei cap, got {}",
+            excess
+        );
+        assert!(plan.net_profit_eth_wei >= U256::from(100_000_000_000_000u128));
     }
 }

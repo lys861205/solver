@@ -6,7 +6,7 @@ solc = "/usr/local/bin/solc"
 evm_version = "cancun"
 offline = true
 optimizer = true
-optimizer_runs = 500
+optimizer_runs = 200
 via_ir = true
 
 [fmt]

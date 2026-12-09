@@ -8,6 +8,7 @@ sol! {
 
     #[sol(rpc)]
     interface IUniswapV2Pair {
+        function factory() external view returns (address);
         function token0() external view returns (address);
         function token1() external view returns (address);
         function getReserves() external view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast);
@@ -22,6 +23,7 @@ sol! {
 
     #[sol(rpc)]
     interface IUniswapV3Pool {
+        function factory() external view returns (address);
         function token0() external view returns (address);
         function token1() external view returns (address);
         function fee() external view returns (uint24);
@@ -108,6 +110,7 @@ sol! {
 
     #[sol(rpc)]
     interface IAerodromeV2Pool {
+        function factory() external view returns (address);
         function token0() external view returns (address);
         function token1() external view returns (address);
         function stable() external view returns (bool);
@@ -219,6 +222,96 @@ sol! {
             uint128 protocolFeesToken0,
             uint128 protocolFeesToken1
         );
+    }
+
+    // ==================== Uniswap V4 (Singleton PoolManager + StateView + V4Quoter) ====================
+
+    #[sol(rpc)]
+    interface IUniswapV4PoolManager {
+        event Initialize(
+            bytes32 indexed id,
+            address indexed currency0,
+            address indexed currency1,
+            uint24 fee,
+            int24 tickSpacing,
+            address hooks,
+            uint160 sqrtPriceX96,
+            int24 tick
+        );
+
+        event ModifyLiquidity(
+            bytes32 indexed id,
+            address indexed sender,
+            int24 tickLower,
+            int24 tickUpper,
+            int256 liquidityDelta,
+            bytes32 salt
+        );
+
+        event Swap(
+            bytes32 indexed id,
+            address indexed sender,
+            int128 amount0,
+            int128 amount1,
+            uint160 sqrtPriceX96,
+            uint128 liquidity,
+            int24 tick,
+            uint24 fee
+        );
+    }
+
+    #[sol(rpc)]
+    interface IUniswapV4StateView {
+        function getSlot0(bytes32 poolId)
+            external
+            view
+            returns (
+                uint160 sqrtPriceX96,
+                int24 tick,
+                uint24 protocolFee,
+                uint24 lpFee
+            );
+
+        function getLiquidity(bytes32 poolId) external view returns (uint128 liquidity);
+
+        function getTickBitmap(bytes32 poolId, int16 tick) external view returns (uint256 tickBitmap);
+
+        function getTickInfo(bytes32 poolId, int24 tick)
+            external
+            view
+            returns (
+                uint128 liquidityGross,
+                int128 liquidityNet,
+                uint256 feeGrowthOutside0X128,
+                uint256 feeGrowthOutside1X128
+            );
+    }
+
+    #[sol(rpc)]
+    interface IUniswapV4Quoter {
+        struct PoolKey {
+            address currency0;
+            address currency1;
+            uint24 fee;
+            int24 tickSpacing;
+            address hooks;
+        }
+
+        struct QuoteExactSingleParams {
+            PoolKey poolKey;
+            bool zeroForOne;
+            uint128 exactAmount;
+            bytes hookData;
+        }
+
+        function quoteExactInputSingle(QuoteExactSingleParams memory params)
+            external
+            returns (uint256 amountOut, uint256 gasEstimate);
+    }
+
+    #[sol(rpc)]
+    interface IERC20Meta {
+        function decimals() external view returns (uint8);
     }
 
     // ==================== Multicall3 & OP Stack GasPriceOracle ====================

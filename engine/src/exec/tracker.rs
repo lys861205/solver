@@ -17,6 +17,7 @@ use crate::intent::solver::estimate_value_in_weth;
 use crate::ops::alert::{AlertClient, AlertLevel};
 use crate::ops::journal::{JournalRecord, TradeJournal};
 use crate::ops::metrics::SolverMetrics;
+use crate::rpc::flashblocks::FlashblockReceiptNotifier;
 use crate::rpc::store::PoolStore;
 use crate::strategy::optimizer::format_eth;
 
@@ -29,6 +30,7 @@ sol! {
     error InvalidCallback();
     error InsufficientProfit(uint256 actualProfit, uint256 minProfit);
     error Expired(uint256 currentBlock, uint256 maxBlockNumber);
+    error StateStale();
     error TransferFailed();
 }
 
@@ -131,6 +133,9 @@ pub fn classify_revert_error(err_msg: &str) -> RevertReason {
                 max_block: 0,
             };
         }
+        if selector == StateStale::SELECTOR {
+            return RevertReason::CompetitiveStateDrifted("StateStale");
+        }
         // Permit2 / UniswapX 常见竞争性错误选择器
         match selector {
             // InvalidNonce() - 订单已被其他 Filler 抢先吃掉
@@ -172,6 +177,9 @@ pub fn classify_revert_error(err_msg: &str) -> RevertReason {
             current_block: 0,
             max_block: 0,
         };
+    }
+    if err_msg.contains("StateStale") {
+        return RevertReason::CompetitiveStateDrifted("StateStale");
     }
     if err_msg.contains("InvalidNonce") {
         return RevertReason::CompetitiveIntentAlreadyFilled("InvalidNonce");
@@ -495,6 +503,7 @@ pub fn spawn_tx_tracker(
     latest_base_fee_wei: Arc<AtomicU64>,
     in_flight_txs: Arc<AtomicUsize>,
     pool_release_tx: mpsc::UnboundedSender<Vec<Address>>,
+    fb_receipt_notifier: Option<FlashblockReceiptNotifier>,
     journal: TradeJournal,
     alerts: AlertClient,
     metrics: Arc<SolverMetrics>,
@@ -512,6 +521,7 @@ pub fn spawn_tx_tracker(
             let ledger_ref = Arc::clone(&ledger);
             let inflight = Arc::clone(&in_flight_txs);
             let rel_tx = pool_release_tx.clone();
+            let fb_notifier = fb_receipt_notifier.clone();
             let jn = journal.clone();
             let al = alerts.clone();
             let mt = Arc::clone(&metrics);
@@ -519,7 +529,18 @@ pub fn spawn_tx_tracker(
             inflight.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
                 track_single_tx(
-                    exec, st, rg, blk_atomic, bf_atomic, ledger_ref, rel_tx, jn, al, mt, item,
+                    exec,
+                    st,
+                    rg,
+                    blk_atomic,
+                    bf_atomic,
+                    ledger_ref,
+                    rel_tx,
+                    fb_notifier,
+                    jn,
+                    al,
+                    mt,
+                    item,
                 )
                 .await;
                 inflight.fetch_sub(1, Ordering::SeqCst);
@@ -539,25 +560,62 @@ async fn track_single_tx(
     latest_base_fee_wei: Arc<AtomicU64>,
     ledger: Arc<Mutex<PnlLedger>>,
     pool_release_tx: mpsc::UnboundedSender<Vec<Address>>,
+    fb_receipt_notifier: Option<FlashblockReceiptNotifier>,
     journal: TradeJournal,
     alerts: AlertClient,
     metrics: Arc<SolverMetrics>,
     item: TrackedTx,
 ) {
-    let _pool_release_guard = item.release_pools_on_settle.then(|| PoolReleaseGuard {
+    let mut pool_release_guard = item.release_pools_on_settle.then(|| PoolReleaseGuard {
         tx: pool_release_tx,
         pools: Some(item.pools.clone()),
     });
-    let _signer_settle_guard = SignerSettleGuard {
+    let mut signer_settle_guard = Some(SignerSettleGuard {
         executor: Arc::clone(&executor),
         signer_idx: item.signer_idx,
-    };
+    });
+    let mut fb_rx = fb_receipt_notifier.map(|n| n.subscribe(item.tx_hash));
+    let mut fb_included = false;
     let is_dex_arb = item.kind == "DEX_ARB" || item.kind == "DEX_BATCH_ARB";
     let provider = executor.provider();
     let deadline = Duration::from_secs(12);
+    let mut first_poll = true;
 
     loop {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let poll_delay = if first_poll {
+            first_poll = false;
+            Duration::from_millis(150)
+        } else {
+            Duration::from_millis(250)
+        };
+
+        // 优先监听 200ms Flashblocks 预确认回执：一旦在子块流中看到自身 tx_hash，
+        // 立刻释放热门池在途锁与 EOA 槽位（~100-200ms），不必死等 2s 封块后的 HTTP eth_getTransactionReceipt。
+        if let Some(rx) = fb_rx.as_mut() {
+            tokio::select! {
+                res = rx => {
+                    fb_rx = None;
+                    if let Ok(inc) = res {
+                        fb_included = true;
+                        pool_release_guard.take();
+                        signer_settle_guard.take();
+                        info!(
+                            kind = item.kind,
+                            tx = %item.tx_hash,
+                            nonce = item.nonce,
+                            block = ?inc.block_number,
+                            flashblock_index = inc.flashblock_index,
+                            status = ?inc.status,
+                            elapsed_ms = item.broadcast_at.elapsed().as_millis() as u64,
+                            "[TX FLASHBLOCK INCLUDED] Unlocked hot pools & EOA slot immediately; awaiting sealed receipt for final PnL"
+                        );
+                    }
+                }
+                _ = tokio::time::sleep(poll_delay) => {}
+            }
+        } else {
+            tokio::time::sleep(poll_delay).await;
+        }
 
         // #2 修复：用一次 raw_request 同时取回执与 OP Stack `l1Fee`，省掉第二次 eth_getTransactionReceipt；
         // alloy 的强类型 TransactionReceipt 反序列化会丢弃 l1Fee，故先取原始 JSON 字段再转回执。
@@ -587,8 +645,8 @@ async fn track_single_tx(
             Ok(Some((receipt, l1_fee_wei))) => {
                 // 回执已到手，池子状态与签名 nonce 都已是链上终态，立即释放负载锁，
                 // 不再让 Revert 归因诊断（1.5s+3s 超时）占住热门池子在途锁。
-                drop(_pool_release_guard);
-                drop(_signer_settle_guard);
+                pool_release_guard.take();
+                signer_settle_guard.take();
 
                 let gas_used = U256::from(receipt.gas_used);
                 let eff_gas_price = U256::from(receipt.effective_gas_price);
@@ -791,6 +849,19 @@ async fn track_single_tx(
             }
             Ok(None) => {
                 let cur_block = latest_block_number.load(Ordering::Relaxed);
+                // 若 Flashblocks 已确认打包但普通 HTTP 节点尚未同步封块回执，绝不误发 Cancel 交易；超时后直接退出等待即可
+                if fb_included {
+                    if item.broadcast_at.elapsed() >= deadline {
+                        warn!(
+                            kind = item.kind,
+                            tx = %item.tx_hash,
+                            nonce = item.nonce,
+                            "Flashblock-included tx did not return sealed HTTP receipt within 12s; skipping cancel"
+                        );
+                        return;
+                    }
+                    continue;
+                }
                 let expired_by_block = item.max_block_number > 0
                     && cur_block > item.max_block_number.saturating_add(2);
                 let expired_by_time = item.broadcast_at.elapsed() >= deadline;
@@ -1120,10 +1191,18 @@ mod tests {
         let r5 = classify_revert_error("execution reverted: V2: K");
         assert!(!r5.is_competitive());
 
-        // 6. 块内状态漂移（块末 eth_call 恢复成功）-> 竞争性，绝不拉黑健康池
+        // 6. 块内状态漂移（块末 eth_call 恢复成功）与入口早退 StateStale() -> 竞争性，绝不拉黑健康池
         let r6 = RevertReason::CompetitiveStateDrifted("eth_call_succeeded_at_block_end");
         assert!(r6.is_competitive());
         assert!(r6.label().starts_with("competitive:StateDrifted("));
+
+        let stale_hex = format!(
+            "execution reverted: 0x{}",
+            hex::encode(StateStale {}.abi_encode())
+        );
+        let r7 = classify_revert_error(&stale_hex);
+        assert!(r7.is_competitive());
+        assert_eq!(r7, RevertReason::CompetitiveStateDrifted("StateStale"));
     }
 
     #[test]

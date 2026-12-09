@@ -1,10 +1,115 @@
-use alloy::primitives::{Address, U256};
+use alloy::primitives::{aliases::I24, aliases::U24, keccak256, Address, B256, U256};
+use alloy::sol;
+use alloy::sol_types::SolValue;
 use anyhow::{bail, Result};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::config::base_addresses::WETH;
 use crate::dex::{DexProtocol, Pool};
 use crate::math::v3::{simulate_v3_swap_exact_in_bounded, MAX_TICK, MIN_TICK};
+
+sol! {
+    struct AbiV4PoolKey {
+        address currency0;
+        address currency1;
+        uint24 fee;
+        int24 tickSpacing;
+        address hooks;
+    }
+}
+
+/// Uniswap V4 PoolKey（用于计算官方 `PoolId = keccak256(abi.encode(key))` 与紧凑 41B Calldata 编码）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct V4PoolKey {
+    /// 链上真实 currency0（原生 ETH 池为 `Address::ZERO`）
+    pub currency0: Address,
+    pub currency1: Address,
+    pub fee: u32,
+    pub tick_spacing: i32,
+    pub hooks: Address,
+}
+
+impl V4PoolKey {
+    /// 按 Uniswap V4 规范（`currency0 < currency1`）构造无 Hook 池键
+    pub fn hookless(a: Address, b: Address, fee: u32, tick_spacing: i32) -> Option<Self> {
+        if a == b || tick_spacing <= 0 || fee >= 1_000_000 {
+            return None;
+        }
+        let (currency0, currency1) = if a < b { (a, b) } else { (b, a) };
+        Some(Self {
+            currency0,
+            currency1,
+            fee,
+            tick_spacing,
+            hooks: Address::ZERO,
+        })
+    }
+
+    #[inline]
+    pub fn is_native0(&self) -> bool {
+        self.currency0.is_zero()
+    }
+
+    /// 供套利图使用的 ERC20 代币地址（原生 ETH `address(0)` 归一化为 Base `WETH`，合约执行时自动解包/封装）
+    #[inline]
+    pub fn graph_token0(&self) -> Address {
+        if self.currency0.is_zero() {
+            WETH
+        } else {
+            self.currency0
+        }
+    }
+
+    #[inline]
+    pub fn graph_token1(&self) -> Address {
+        self.currency1
+    }
+
+    /// 精确复刻 Uniswap V4 `PoolIdLibrary.toId(PoolKey)`：`keccak256(abi.encode(key))`
+    pub fn pool_id(&self) -> B256 {
+        let abi_key = AbiV4PoolKey {
+            currency0: self.currency0,
+            currency1: self.currency1,
+            fee: U24::from(self.fee),
+            tickSpacing: I24::try_from(self.tick_spacing).unwrap_or_default(),
+            hooks: self.hooks,
+        };
+        keccak256(abi_key.abi_encode())
+    }
+
+    /// 生成无冲突的 20 字节合成地址作为 `PoolStore` / `ArbGraph` / `RiskGuard` 统一主键
+    pub fn synthetic_address(&self) -> Address {
+        Self::synthetic_address_from_id(self.pool_id())
+    }
+
+    pub fn synthetic_address_from_id(pool_id: B256) -> Address {
+        let mut preimage = [0u8; 47];
+        preimage[..15].copy_from_slice(b"uniswap_v4_pool");
+        preimage[15..].copy_from_slice(pool_id.as_slice());
+        let h = keccak256(preimage);
+        Address::from_slice(&h[12..32])
+    }
+
+    /// 将无 Hook V4 池参数打包进 `ArbExecutor` 41B/跳的 20 字节 `pool` 槽位（与合约 `_unpackV4Meta` 逐位对齐）：
+    /// `[fee(3B BE) | tickSpacing(3B BE int24) | flags(1B: bit0=isNative0) | reserved(13B zeros)]`
+    pub fn pack_meta_address(&self) -> Address {
+        let mut bytes = [0u8; 20];
+        let fee_be = self.fee.to_be_bytes();
+        bytes[0] = fee_be[1];
+        bytes[1] = fee_be[2];
+        bytes[2] = fee_be[3];
+
+        let ts_u24 = (self.tick_spacing as u32) & 0x00ff_ffff;
+        let ts_be = ts_u24.to_be_bytes();
+        bytes[3] = ts_be[1];
+        bytes[4] = ts_be[2];
+        bytes[5] = ts_be[3];
+
+        bytes[6] = u8::from(self.is_native0());
+        Address::from(bytes)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct UniV3Pool {
@@ -25,6 +130,10 @@ pub struct UniV3Pool {
     pub tick_bounds: Option<(i32, i32)>,
     /// 上次加载 Tick 窗口时的中心参考 Tick（用于左右两侧独立计算漂移余量，防止非对称窗口死循环刷新）
     pub tick_bounds_anchor: Option<i32>,
+    /// 仅 Uniswap V4 使用：官方 32 字节 `PoolId`
+    pub v4_pool_id: Option<B256>,
+    /// 仅 Uniswap V4 使用：完整 `PoolKey`（含真实 `currency0` 原生 ETH 标记与钩子地址）
+    pub v4_key: Option<V4PoolKey>,
 }
 
 impl UniV3Pool {
@@ -52,10 +161,12 @@ impl UniV3Pool {
             ticks: Arc::new(BTreeMap::new()),
             tick_bounds: None,
             tick_bounds_anchor: None,
+            v4_pool_id: None,
+            v4_key: None,
         }
     }
 
-    /// 按指定集中流动性协议创建池子（支持 UniswapV3 / AerodromeSlipstream / PancakeV3 / SushiV3）
+    /// 按指定集中流动性协议创建池子（支持 UniswapV3 / AerodromeSlipstream / PancakeV3 / SushiV3 / UniswapV4）
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_protocol(
         protocol: DexProtocol,
@@ -81,6 +192,36 @@ impl UniV3Pool {
             ticks: Arc::new(BTreeMap::new()),
             tick_bounds: None,
             tick_bounds_anchor: None,
+            v4_pool_id: None,
+            v4_key: None,
+        }
+    }
+
+    /// 创建 Uniswap V4 无 Hook 集中流动性池（自动将原生 ETH `address(0)` 归一化为 `WETH` 接入套利图）
+    pub fn new_uniswap_v4(
+        key: V4PoolKey,
+        lp_fee_pips: u32,
+        sqrt_price_x96: U256,
+        tick: i32,
+        liquidity: u128,
+    ) -> Self {
+        let pool_id = key.pool_id();
+        let synthetic_addr = V4PoolKey::synthetic_address_from_id(pool_id);
+        Self {
+            address: synthetic_addr,
+            protocol: DexProtocol::UniswapV4,
+            token0: key.graph_token0(),
+            token1: key.graph_token1(),
+            fee_pips: lp_fee_pips,
+            tick_spacing: key.tick_spacing,
+            sqrt_price_x96,
+            tick,
+            liquidity,
+            ticks: Arc::new(BTreeMap::new()),
+            tick_bounds: None,
+            tick_bounds_anchor: None,
+            v4_pool_id: Some(pool_id),
+            v4_key: Some(key),
         }
     }
 

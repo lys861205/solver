@@ -1,5 +1,6 @@
 use alloy::primitives::{address, Address, U256};
 use anyhow::{Context, Result};
+use std::collections::HashSet;
 use std::str::FromStr;
 
 /// Base Mainnet (Chain ID 8453) 官方核心合约与代币地址
@@ -48,6 +49,14 @@ pub mod base_addresses {
     pub const SUSHI_V3_FACTORY: Address = address!("c35DADB65012eC5796536bD9864eD8773aBc74C4");
     pub const SUSHI_V3_QUOTER_V2: Address = address!("b1E835Dc2785b52265711e17fCCb0fd018226a6e");
 
+    // Uniswap V4 on Base (Official Singleton PoolManager + StateView + V4Quoter)
+    pub const UNISWAP_V4_POOL_MANAGER: Address =
+        address!("498581fF718922c3f8e6A244956aF099B2652b2b");
+    pub const UNISWAP_V4_STATE_VIEW: Address =
+        address!("a3c0c9b65bad0b08107aa264b0f3db444b867a71");
+    pub const UNISWAP_V4_QUOTER: Address =
+        address!("0d5e0f971ed27fbff6c2837bf31316121532048d");
+
     // UniswapX & Permit2 on Base
     pub const UNISWAPX_PRIORITY_ORDER_REACTOR: Address =
         address!("000000001Ec5656dcdB24D90DFa42742738De729");
@@ -63,8 +72,22 @@ pub struct AppConfig {
     pub chain_id: u64,
     pub http_rpc_url: String,
     pub ws_rpc_url: String,
+    /// 可选额外冗余 WS RPC 列表（逗号分隔 `EXTRA_WS_RPCS`），与主 WS 并行竞速取最快 200ms 日志
+    pub extra_ws_rpc_urls: Vec<String>,
+    /// 可选 Base 200ms Flashblocks 兼容 WebSocket 预确认流地址（`FLASHBLOCKS_WS_URL`，留空关闭）
+    pub flashblocks_ws_url: Option<String>,
     /// 可选多节点并发广播 RPC 列表（逗号分隔 `BROADCAST_RPCS`，实盘时与主 HTTP RPC 并行直达 Sequencer）
     pub broadcast_rpc_urls: Vec<String>,
+    /// 是否开启动态链上活跃池/长尾代币自动发现（默认 true，打破 14 个硬编码蓝筹限制）
+    pub dynamic_discovery_enabled: bool,
+    /// 动态池发现回溯区块数（默认 1500 块，Base 200ms 节奏约 5 分钟活跃窗口）
+    pub dynamic_discovery_lookback_blocks: u64,
+    /// 动态发现最多额外纳入的活跃池子数（默认 120）
+    pub dynamic_max_pools: usize,
+    /// 可选手动追加关注的代币地址列表（逗号分隔 `EXTRA_TOKENS`，自动与 WETH/USDC 配对扫描全所及 V4）
+    pub extra_tokens: Vec<Address>,
+    /// 可选代币黑名单（逗号分隔 `TOKEN_BLACKLIST`，排除已知含税/异常代币）
+    pub token_blacklist: HashSet<Address>,
     pub shadow_mode: bool,
     pub min_profit_wei: U256,
     pub estimated_gas_units: u64,
@@ -81,8 +104,10 @@ pub struct AppConfig {
     pub adaptive_bidding: bool,
     /// 自适应竞价最高比例上限（bps，默认 9000 = 90%）
     pub max_bribe_bps: u64,
-    /// 合约级 `maxBlockNumber` 相对当前块的偏移（默认 2 块，Base 约 400ms）
+    /// 合约级 `maxBlockNumber` 相对当前块的偏移（Base 每 2 秒封 1 个 L2 块、内含 10 个 200ms Flashblock；默认 2 块）
     pub max_block_offset: u64,
+    /// 启用合约入口前置价格/储备状态断言（`executeArbPackedGuarded`，被抢跑时 ~26k gas 早退省 80%+ Revert Gas；默认 true）
+    pub enable_state_guard: bool,
     /// 闭环最大跳数（2~4，默认 3；设为 4 会显著增加运行期闭环数量与 CPU 开销）
     pub max_cycle_hops: u32,
     /// 运行期重新发现新池并入图周期（秒，0 表示禁用；启用后定时做一次零盲窗全量重订阅）
@@ -167,6 +192,60 @@ impl AppConfig {
             .filter(|s| !s.is_empty() && s != &http_rpc_url)
             .collect();
 
+        let extra_ws_rpc_urls: Vec<String> = std::env::var("EXTRA_WS_RPCS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != &ws_rpc_url)
+            .collect();
+
+        let flashblocks_ws_url = std::env::var("FLASHBLOCKS_WS_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let dynamic_discovery_enabled = std::env::var("DYNAMIC_DISCOVERY_ENABLED")
+            .unwrap_or_else(|_| "true".to_string())
+            .parse::<bool>()
+            .context("invalid DYNAMIC_DISCOVERY_ENABLED boolean")?;
+
+        let dynamic_discovery_lookback_blocks = std::env::var("DYNAMIC_DISCOVERY_LOOKBACK_BLOCKS")
+            .unwrap_or_else(|_| "1500".to_string())
+            .parse::<u64>()
+            .context("invalid DYNAMIC_DISCOVERY_LOOKBACK_BLOCKS")?
+            .clamp(50, 20_000);
+
+        let dynamic_max_pools = std::env::var("DYNAMIC_MAX_POOLS")
+            .unwrap_or_else(|_| "120".to_string())
+            .parse::<usize>()
+            .context("invalid DYNAMIC_MAX_POOLS")?
+            .clamp(0, 500);
+
+        let mut extra_tokens = Vec::new();
+        for tok in std::env::var("EXTRA_TOKENS").unwrap_or_default().split(',') {
+            let t = tok.trim();
+            if !t.is_empty() {
+                let addr = Address::from_str(t)
+                    .with_context(|| format!("invalid EXTRA_TOKENS address: {}", t))?;
+                if !addr.is_zero() && !extra_tokens.contains(&addr) {
+                    extra_tokens.push(addr);
+                }
+            }
+        }
+
+        let mut token_blacklist = HashSet::new();
+        for tok in std::env::var("TOKEN_BLACKLIST")
+            .unwrap_or_default()
+            .split(',')
+        {
+            let t = tok.trim();
+            if !t.is_empty() {
+                let addr = Address::from_str(t)
+                    .with_context(|| format!("invalid TOKEN_BLACKLIST address: {}", t))?;
+                token_blacklist.insert(addr);
+            }
+        }
+
         let max_priority_fee_wei = std::env::var("MAX_PRIORITY_FEE_WEI")
             .unwrap_or_else(|_| "500000000000".to_string()) // 默认 500 gwei，避免大额暴利单被低上限锁死（仍受毛利盈亏平衡严格封顶）
             .parse::<u128>()
@@ -200,16 +279,30 @@ impl AppConfig {
             .context("invalid MAX_BLOCK_OFFSET")?
             .clamp(1, 12);
 
+        let enable_state_guard = std::env::var("ENABLE_STATE_GUARD")
+            .unwrap_or_else(|_| "true".to_string())
+            .parse::<bool>()
+            .context("invalid ENABLE_STATE_GUARD boolean")?;
+
         let max_cycle_hops = std::env::var("MAX_CYCLE_HOPS")
             .unwrap_or_else(|_| "3".to_string())
             .parse::<u32>()
             .context("invalid MAX_CYCLE_HOPS")?
             .clamp(2, 4);
 
-        let pool_rediscover_secs = std::env::var("POOL_REDISCOVER_SECS")
-            .unwrap_or_else(|_| "0".to_string())
-            .parse::<u64>()
-            .context("invalid POOL_REDISCOVER_SECS")?;
+        let pool_rediscover_secs = match std::env::var("POOL_REDISCOVER_SECS") {
+            Ok(v) if !v.trim().is_empty() => v
+                .trim()
+                .parse::<u64>()
+                .context("invalid POOL_REDISCOVER_SECS")?,
+            _ => {
+                if dynamic_discovery_enabled {
+                    300
+                } else {
+                    0
+                }
+            }
+        };
 
         let intent_bribe_bps = std::env::var("INTENT_BRIBE_BPS")
             .unwrap_or_else(|_| "8800".to_string())
@@ -304,7 +397,14 @@ impl AppConfig {
             chain_id: base_addresses::CHAIN_ID,
             http_rpc_url,
             ws_rpc_url,
+            extra_ws_rpc_urls,
+            flashblocks_ws_url,
             broadcast_rpc_urls,
+            dynamic_discovery_enabled,
+            dynamic_discovery_lookback_blocks,
+            dynamic_max_pools,
+            extra_tokens,
+            token_blacklist,
             shadow_mode,
             min_profit_wei,
             estimated_gas_units,
@@ -317,6 +417,7 @@ impl AppConfig {
             adaptive_bidding,
             max_bribe_bps,
             max_block_offset,
+            enable_state_guard,
             max_cycle_hops,
             pool_rediscover_secs,
             intent_bribe_bps,

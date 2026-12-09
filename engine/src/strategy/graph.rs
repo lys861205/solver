@@ -33,6 +33,58 @@ pub struct ArbGraph {
     pool_to_cycles: HashMap<Address, Vec<usize>>,
 }
 
+/// 判断协议是否属于 V2/AeroV2（支持推币入池 `directToSecond` 省气模式）
+#[inline]
+fn is_v2_family_proto(protocol: DexProtocol) -> bool {
+    matches!(
+        protocol,
+        DexProtocol::UniswapV2 | DexProtocol::AerodromeV2 | DexProtocol::AerodromeStable
+    )
+}
+
+/// 判断协议是否属于 V3/CL（支持 `recipient = nextPool` 直接出币给下一跳 V2 池）
+#[inline]
+fn is_v3_family_proto(protocol: DexProtocol) -> bool {
+    matches!(
+        protocol,
+        DexProtocol::UniswapV3
+            | DexProtocol::AerodromeSlipstream
+            | DexProtocol::PancakeV3
+            | DexProtocol::SushiV3
+    )
+}
+
+/// 若混合 V2/V3 闭环当前未以 `V3 -> V2` 起始，且旋转后起点仍属于 `base_set`，
+/// 则优先旋转为 `V3 -> V2` 起始，使链上 `ArbExecutor` 自动触发 `directToSecond`（每条混合环省 ~25k-35k Gas）。
+fn orient_cycle_for_direct_to_second(
+    hops: &mut [SwapHop],
+    base_set: &HashSet<Address>,
+    default_base: Address,
+) -> Address {
+    let n = hops.len();
+    if n < 2 {
+        return default_base;
+    }
+    // 已经是 V3->V2 起始，或纯 V3（已走逆序嵌套省气）、或 V4 起始（V4->V2 本身已支持直连 take），无需旋转
+    if (is_v3_family_proto(hops[0].protocol) && is_v2_family_proto(hops[1].protocol))
+        || hops.iter().all(|h| is_v3_family_proto(h.protocol))
+        || hops[0].protocol == DexProtocol::UniswapV4
+    {
+        return default_base;
+    }
+    for shift in 1..n {
+        let next = (shift + 1) % n;
+        if is_v3_family_proto(hops[shift].protocol)
+            && is_v2_family_proto(hops[next].protocol)
+            && base_set.contains(&hops[shift].token_in)
+        {
+            hops.rotate_left(shift);
+            return hops[0].token_in;
+        }
+    }
+    default_base
+}
+
 /// 生成有向池子闭环的旋转规范键：确保 `WETH->USDC->WETH` 与 `USDC->WETH->USDC` 不被重复收录
 fn canonical_cycle_key(hops: &[(Address, bool)]) -> Vec<(Address, bool)> {
     let n = hops.len();
@@ -92,6 +144,7 @@ impl ArbGraph {
 
         let mut cycles = Vec::new();
         let mut seen_keys: HashSet<Vec<(Address, bool)>> = HashSet::new();
+        let base_set: HashSet<Address> = base_tokens.iter().copied().collect();
 
         fn hop_of(
             token_in: Address,
@@ -111,6 +164,7 @@ impl ArbGraph {
         fn visit(
             adj: &HashMap<Address, Vec<(Address, Address, DexProtocol, u32, i32, bool)>>,
             base: Address,
+            base_set: &HashSet<Address>,
             max_hops: usize,
             path: &mut Vec<SwapHop>,
             visited_pools: &mut HashSet<Address>,
@@ -143,8 +197,10 @@ impl ArbGraph {
                         if seen_keys.insert(key) {
                             let mut hops = path.clone();
                             hops.push(hop);
+                            let oriented_base =
+                                orient_cycle_for_direct_to_second(&mut hops, base_set, base);
                             cycles.push(ArbCycle {
-                                base_token: base,
+                                base_token: oriented_base,
                                 hops,
                             });
                         }
@@ -156,7 +212,16 @@ impl ArbGraph {
                 if path.len() + 1 < max_hops {
                     visited_pools.insert(edge.0);
                     path.push(hop);
-                    if !visit(adj, base, max_hops, path, visited_pools, cycles, seen_keys) {
+                    if !visit(
+                        adj,
+                        base,
+                        base_set,
+                        max_hops,
+                        path,
+                        visited_pools,
+                        cycles,
+                        seen_keys,
+                    ) {
                         path.pop();
                         visited_pools.remove(&edge.0);
                         return false;
@@ -178,6 +243,7 @@ impl ArbGraph {
                 if !visit(
                     &adj,
                     base_token,
+                    &base_set,
                     max_hops,
                     &mut path,
                     &mut visited_pools,
@@ -321,5 +387,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_mixed_v2_v3_cycle_rotates_to_v3_first_for_direct_to_second() {
+        use crate::dex::UniV2Pool;
+        use alloy::primitives::U256;
+
+        let mut store = PoolStore::new();
+        let p_v2 = address!("0000000000000000000000000000000000000201");
+        let p_v3 = address!("0000000000000000000000000000000000000301");
+        store.upsert(DexPool::UniswapV2(UniV2Pool::new(
+            p_v2,
+            WETH,
+            USDC,
+            U256::from(100_000_000u64),
+            U256::from(100_000_000u64),
+        )));
+        store.upsert(DexPool::UniswapV3(UniV3Pool::new(
+            p_v3,
+            WETH,
+            USDC,
+            500,
+            10,
+            get_sqrt_ratio_at_tick(0).unwrap(),
+            0,
+            1_000_000u128,
+        )));
+
+        // 多本位币模式下，两个方向都应自动旋转为 V3 首跳 -> V2 次跳，触发 directToSecond 省气
+        let graph = ArbGraph::build_multi_base(&store, &[WETH, USDC]);
+        assert_eq!(graph.cycles.len(), 2);
+        for cycle in &graph.cycles {
+            assert_eq!(cycle.hops[0].protocol, DexProtocol::UniswapV3);
+            assert_eq!(cycle.hops[1].protocol, DexProtocol::UniswapV2);
+            assert_eq!(cycle.base_token, cycle.hops[0].token_in);
+        }
+
+        // 单本位币模式下，若次级代币不在 base_tokens 内，保持原起点不变
+        let single = ArbGraph::build(&store, WETH);
+        assert_eq!(single.cycles.len(), 2);
+        assert!(single.cycles.iter().all(|c| c.base_token == WETH));
     }
 }

@@ -1,4 +1,5 @@
 pub mod abi;
+pub mod flashblocks;
 pub mod loader;
 pub mod store;
 pub mod subscriber;

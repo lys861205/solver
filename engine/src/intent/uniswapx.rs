@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alloy::primitives::Address;
 use anyhow::{Context, Result};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, RwLock};
 use tracing::{debug, info, warn};
 
 use crate::config::base_addresses::WETH;
@@ -17,16 +18,24 @@ pub struct IntentPollBatch {
     pub orders: Vec<DecodedIntentOrder>,
 }
 
-/// Base 链 UniswapX 公开意图订单客户端（免费 API，低频轮询防限流）
+/// Base 链 UniswapX 公开意图订单客户端（免费 API，低频轮询防限流；支持动态同步新发现代币白名单）
 pub struct UniswapXClient {
     http: reqwest::Client,
     api_url: String,
     chain_id: u64,
-    allowed_tokens: HashSet<Address>,
+    allowed_tokens: Arc<RwLock<HashSet<Address>>>,
 }
 
 impl UniswapXClient {
     pub fn new(api_url: String, chain_id: u64, allowed_tokens: HashSet<Address>) -> Result<Self> {
+        Self::with_shared_allowed_tokens(api_url, chain_id, Arc::new(RwLock::new(allowed_tokens)))
+    }
+
+    pub fn with_shared_allowed_tokens(
+        api_url: String,
+        chain_id: u64,
+        allowed_tokens: Arc<RwLock<HashSet<Address>>>,
+    ) -> Result<Self> {
         let mut builder = reqwest::Client::builder()
             .http1_only()
             // 强制 TLS 1.2，避免 rustls 0.23 默认发送超大后量子 MLKEM768 ClientHello (>1500B 分片) 导致代理 SNI 嗅探超时
@@ -82,8 +91,9 @@ impl UniswapXClient {
 
         let body = resp.bytes().await.context("failed reading UniswapX body")?;
         let now_secs = current_unix_secs();
+        let allowed_snapshot = self.allowed_tokens.read().await.clone();
         let (raw_count, orders) =
-            parse_and_filter_orders_with_stats(&body, &self.allowed_tokens, now_secs)?;
+            parse_and_filter_orders_with_stats(&body, &allowed_snapshot, now_secs)?;
         Ok(IntentPollBatch { raw_count, orders })
     }
 

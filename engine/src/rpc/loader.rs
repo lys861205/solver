@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use alloy::eips::BlockId;
-use alloy::primitives::{aliases::I24, aliases::U24, Address, Bytes, U256};
+use alloy::primitives::{aliases::I24, aliases::U24, Address, Bytes, B256, U256};
 use alloy::providers::Provider;
-use alloy::sol_types::SolCall;
+use alloy::rpc::types::Filter;
+use alloy::sol_types::{SolCall, SolEvent};
 use anyhow::Result;
 use futures_util::stream::{self, StreamExt};
 use tracing::{debug, info, warn};
@@ -12,25 +13,59 @@ use tracing::{debug, info, warn};
 use crate::config::base_addresses::{
     AERO, AERODROME_CL_FACTORY, AERODROME_V2_FACTORY, BRETT, CBBTC, CBETH, DEGEN, EURC,
     GAS_PRICE_ORACLE, MORPHO, MULTICALL3, PANCAKE_V3_FACTORY, SUSHI_V3_FACTORY, TOSHI,
-    UNISWAP_V2_FACTORY, UNISWAP_V3_FACTORY, USDBC, USDC, VIRTUAL, WELL, WETH, WSTETH,
+    UNISWAP_V2_FACTORY, UNISWAP_V3_FACTORY, UNISWAP_V4_POOL_MANAGER, UNISWAP_V4_STATE_VIEW, USDBC,
+    USDC, VIRTUAL, WELL, WETH, WSTETH,
 };
-use crate::dex::{DexPool, DexProtocol, Pool, UniV2Pool, UniV3Pool};
+use crate::dex::{DexPool, DexProtocol, Pool, UniV2Pool, UniV3Pool, V4PoolKey};
 use crate::math::v3::{MAX_TICK, MIN_TICK};
 use crate::rpc::abi::{
     IAerodromeCLFactory, IAerodromeCLPool, IAerodromeV2Factory, IAerodromeV2Pool, IGasPriceOracle,
     IMulticall3, IPancakeV3Pool, IUniswapV2Factory, IUniswapV2Pair, IUniswapV3Factory,
-    IUniswapV3Pool,
+    IUniswapV3Pool, IUniswapV4PoolManager, IUniswapV4StateView,
 };
 use crate::rpc::store::PoolStore;
 
 /// Uniswap V3 / SushiSwap V3 标准费率档位（pips: 0.01%, 0.05%, 0.30%, 1.00%）
 const UNI_V3_FEE_TIERS: [u32; 4] = [100, 500, 3000, 10_000];
 
+/// Uniswap V4 标准无 Hook `(fee_pips, tick_spacing)` 档位
+const UNI_V4_TIERS: [(u32, i32); 4] = [(100, 1), (500, 10), (3000, 60), (10_000, 200)];
+
 /// PancakeSwap V3 标准费率档位（pips: 0.01%, 0.05%, 0.25%, 1.00%）
 const PANCAKE_V3_FEE_TIERS: [u32; 4] = [100, 500, 2500, 10_000];
 
 /// Aerodrome Slipstream 标准 TickSpacing 档位（涵盖稳定币 1、主流币 50/100/200 及高波动 2000）
 const AERO_CL_TICK_SPACINGS: [i32; 5] = [1, 50, 100, 200, 2000];
+
+/// 动态池发现单次 `eth_getLogs` 区块分片上限（兼容公共/商业 Base RPC 限制）
+const DYNAMIC_LOG_CHUNK_BLOCKS: u64 = 500;
+
+/// Base 核心枢纽代币（动态发现的长尾代币须至少与其中之一存在流动池，才能并入主流闭环图）
+pub fn base_hub_tokens() -> HashSet<Address> {
+    HashSet::from([WETH, USDC, USDBC, CBBTC, AERO, CBETH, WSTETH, EURC])
+}
+
+/// 动态链上活跃池与长尾代币发现配置
+#[derive(Debug, Clone)]
+pub struct DynamicDiscoveryConfig {
+    pub enabled: bool,
+    pub lookback_blocks: u64,
+    pub max_pools: usize,
+    pub extra_tokens: Vec<Address>,
+    pub token_blacklist: HashSet<Address>,
+}
+
+impl Default for DynamicDiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            lookback_blocks: 1_500,
+            max_pools: 120,
+            extra_tokens: Vec::new(),
+            token_blacklist: HashSet::new(),
+        }
+    }
+}
 
 /// 按集中流动性 `tick_spacing` 动态返回 `(单侧最大加载初始化 Tick 数, bitmap word 扫描半径)`：
 /// - 窄间距活跃池（tick_spacing=1/10，如 WETH/USDC 0.05% 与稳定币 0.01%）LP 挂单极密集，需更宽窗口避免频繁撞边界漏单；
@@ -256,6 +291,7 @@ enum DiscoveredKind {
     AeroCL,
     PancakeV3 { fee_pips: u32 },
     SushiV3 { fee_pips: u32 },
+    UniV4 { key: V4PoolKey },
 }
 
 /// Phase 1 工厂发现得到的池子句柄（地址在链上永久不可变，可先用于 WS 订阅再拍取块高锚定状态快照）
@@ -265,7 +301,48 @@ pub struct DiscoveredPool {
     kind: DiscoveredKind,
 }
 
-/// Phase 1：通过并发 Multicall3 批量发现白名单代币对在各 DEX 工厂的池子地址
+impl DiscoveredPool {
+    #[inline]
+    pub fn is_v4(&self) -> bool {
+        matches!(self.kind, DiscoveredKind::UniV4 { .. })
+    }
+
+    /// 返回 WebSocket `eth_subscribe("logs")` 应监听的真实合约地址（V4 统一为单例 `PoolManager`）
+    #[inline]
+    pub fn ws_subscribe_address(&self) -> Address {
+        if self.is_v4() {
+            UNISWAP_V4_POOL_MANAGER
+        } else {
+            self.address
+        }
+    }
+}
+
+/// 为指定代币对构建所有无 Hook Uniswap V4 候选池键（若一侧为 WETH 则同时探测原生 ETH `address(0)` 池）
+pub fn build_v4_candidate_keys(token_pairs: &[(Address, Address)]) -> Vec<V4PoolKey> {
+    let mut seen_ids = HashSet::new();
+    let mut keys = Vec::new();
+    for &(token_a, token_b) in token_pairs {
+        let mut currency_pairs = vec![(token_a, token_b)];
+        if token_a == WETH && token_b != Address::ZERO {
+            currency_pairs.push((Address::ZERO, token_b));
+        } else if token_b == WETH && token_a != Address::ZERO {
+            currency_pairs.push((Address::ZERO, token_a));
+        }
+        for (c0, c1) in currency_pairs {
+            for (fee, ts) in UNI_V4_TIERS {
+                if let Some(k) = V4PoolKey::hookless(c0, c1, fee, ts) {
+                    if seen_ids.insert(k.pool_id()) {
+                        keys.push(k);
+                    }
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// Phase 1：通过并发 Multicall3 批量发现白名单代币对在各 DEX 工厂与 Uniswap V4 StateView 的池子地址
 pub async fn discover_pools<P: Provider + Clone>(
     provider: &P,
     token_pairs: &[(Address, Address)],
@@ -358,6 +435,17 @@ pub async fn discover_pools<P: Provider + Clone>(
         }
     }
 
+    // 7. Uniswap V4 无 Hook 池（含原生 ETH address(0) 与 ERC20 池，通过 StateView.getSlot0 一次性并发探测）
+    let v4_candidates = build_v4_candidate_keys(token_pairs);
+    for key in v4_candidates {
+        let pool_id = key.pool_id();
+        discovery_meta.push(DiscoveredKind::UniV4 { key });
+        discovery_calls.push(mc_call(
+            UNISWAP_V4_STATE_VIEW,
+            IUniswapV4StateView::getSlot0Call { poolId: pool_id }.abi_encode(),
+        ));
+    }
+
     let discovery_results = multicall3_aggregate(provider, discovery_calls).await?;
     let mut seen_pools: HashSet<Address> = HashSet::new();
     let mut discovered_pools: Vec<DiscoveredPool> = Vec::new();
@@ -366,30 +454,375 @@ pub async fn discover_pools<P: Provider + Clone>(
         if !res.success || res.returnData.len() < 32 {
             continue;
         }
-        let addr_opt = match kind {
-            DiscoveredKind::UniV2 => {
-                IUniswapV2Factory::getPairCall::abi_decode_returns(&res.returnData).ok()
+        match kind {
+            DiscoveredKind::UniV4 { key } => {
+                if let Ok(slot0) = IUniswapV4StateView::getSlot0Call::abi_decode_returns(&res.returnData) {
+                    if !U256::from(slot0.sqrtPriceX96).is_zero() {
+                        let synth_addr = key.synthetic_address();
+                        if seen_pools.insert(synth_addr) {
+                            discovered_pools.push(DiscoveredPool {
+                                address: synth_addr,
+                                kind,
+                            });
+                        }
+                    }
+                }
             }
-            DiscoveredKind::UniV3 { .. }
-            | DiscoveredKind::PancakeV3 { .. }
-            | DiscoveredKind::SushiV3 { .. } => {
-                IUniswapV3Factory::getPoolCall::abi_decode_returns(&res.returnData).ok()
-            }
-            DiscoveredKind::AeroV2 { .. } => {
-                IAerodromeV2Factory::getPoolCall::abi_decode_returns(&res.returnData).ok()
-            }
-            DiscoveredKind::AeroCL => {
-                IAerodromeCLFactory::getPoolCall::abi_decode_returns(&res.returnData).ok()
-            }
-        };
-        if let Some(addr) = addr_opt {
-            if !addr.is_zero() && seen_pools.insert(addr) {
-                discovered_pools.push(DiscoveredPool { address: addr, kind });
+            _ => {
+                let addr_opt = match kind {
+                    DiscoveredKind::UniV2 => {
+                        IUniswapV2Factory::getPairCall::abi_decode_returns(&res.returnData).ok()
+                    }
+                    DiscoveredKind::UniV3 { .. }
+                    | DiscoveredKind::PancakeV3 { .. }
+                    | DiscoveredKind::SushiV3 { .. } => {
+                        IUniswapV3Factory::getPoolCall::abi_decode_returns(&res.returnData).ok()
+                    }
+                    DiscoveredKind::AeroV2 { .. } => {
+                        IAerodromeV2Factory::getPoolCall::abi_decode_returns(&res.returnData).ok()
+                    }
+                    DiscoveredKind::AeroCL => {
+                        IAerodromeCLFactory::getPoolCall::abi_decode_returns(&res.returnData).ok()
+                    }
+                    DiscoveredKind::UniV4 { .. } => None,
+                };
+                if let Some(addr) = addr_opt {
+                    if !addr.is_zero() && seen_pools.insert(addr) {
+                        discovered_pools.push(DiscoveredPool { address: addr, kind });
+                    }
+                }
             }
         }
     }
 
     Ok(discovered_pools)
+}
+
+/// 合并种子币对与动态发现/手动追加代币，并自动过滤黑名单代币
+pub fn build_expanded_token_pairs(
+    seed_pairs: &[(Address, Address)],
+    extra_tokens: &[Address],
+    blacklist: &HashSet<Address>,
+) -> Vec<(Address, Address)> {
+    let mut seen: HashSet<(Address, Address)> = HashSet::new();
+    let mut pairs = Vec::new();
+
+    let mut push_pair = |a: Address, b: Address| {
+        if a == b || a.is_zero() || b.is_zero() || blacklist.contains(&a) || blacklist.contains(&b)
+        {
+            return;
+        }
+        let canon = if a < b { (a, b) } else { (b, a) };
+        if seen.insert(canon) {
+            pairs.push(canon);
+        }
+    };
+
+    for &(a, b) in seed_pairs {
+        push_pair(a, b);
+    }
+    for &tok in extra_tokens {
+        push_pair(WETH, tok);
+        push_pair(USDC, tok);
+    }
+    pairs
+}
+
+/// 动态扫描近期 Base 链上活跃 `Swap`/`Sync` 与 Uniswap V4 `Initialize` 日志，
+/// 自动发现高活跃长尾代币与官方工厂白名单池子（严格校验 `pool.factory()` 杜绝假池/蜜罐合约）。
+pub async fn discover_pools_with_dynamic<P: Provider + Clone>(
+    provider: &P,
+    seed_pairs: &[(Address, Address)],
+    dyn_cfg: &DynamicDiscoveryConfig,
+) -> Result<Vec<DiscoveredPool>> {
+    let base_pairs =
+        build_expanded_token_pairs(seed_pairs, &dyn_cfg.extra_tokens, &dyn_cfg.token_blacklist);
+    let mut discovered = discover_pools(provider, &base_pairs).await?;
+
+    if !dyn_cfg.enabled || dyn_cfg.max_pools == 0 {
+        return Ok(discovered);
+    }
+
+    let latest_block = match provider.get_block_number().await {
+        Ok(b) if b > 0 => b,
+        Ok(_) => return Ok(discovered),
+        Err(e) => {
+            warn!(error = %e, "[DYNAMIC DISCOVERY] Failed to fetch latest block; using seed pools only");
+            return Ok(discovered);
+        }
+    };
+
+    let from_block = latest_block.saturating_sub(dyn_cfg.lookback_blocks);
+    let hub_tokens = base_hub_tokens();
+    let mut existing_addrs: HashSet<Address> = discovered.iter().map(|p| p.address).collect();
+    let mut pool_activity: HashMap<Address, u32> = HashMap::new();
+    let mut v4_init_keys: Vec<V4PoolKey> = Vec::new();
+    let mut v4_seen_ids: HashSet<B256> = discovered
+        .iter()
+        .filter_map(|p| match p.kind {
+            DiscoveredKind::UniV4 { key } => Some(key.pool_id()),
+            _ => None,
+        })
+        .collect();
+
+    // 分块拉取近期活跃 DEX 日志（安全兼容公共/商业 RPC 500-block getLogs 限制）
+    let mut cursor = from_block;
+    while cursor <= latest_block {
+        let chunk_end = (cursor + DYNAMIC_LOG_CHUNK_BLOCKS - 1).min(latest_block);
+        let dex_filter = Filter::new()
+            .from_block(cursor)
+            .to_block(chunk_end)
+            .event_signature(vec![
+                IUniswapV3Pool::Swap::SIGNATURE_HASH,
+                IPancakeV3Pool::Swap::SIGNATURE_HASH,
+                IUniswapV2Pair::Sync::SIGNATURE_HASH,
+                IAerodromeV2Pool::Sync::SIGNATURE_HASH,
+            ]);
+
+        match provider.get_logs(&dex_filter).await {
+            Ok(logs) => {
+                for log in logs {
+                    if log.removed {
+                        continue;
+                    }
+                    let addr = log.address();
+                    if !existing_addrs.contains(&addr) {
+                        *pool_activity.entry(addr).or_insert(0) += 1;
+                    }
+                }
+            }
+            Err(e) => {
+                debug!(
+                    from = cursor,
+                    to = chunk_end,
+                    error = %e,
+                    "[DYNAMIC DISCOVERY] Chunk get_logs failed; continuing"
+                );
+            }
+        }
+
+        // 同步扫描 Uniswap V4 PoolManager::Initialize 事件，捕获非标费率/间距的无 Hook 新池
+        let v4_filter = Filter::new()
+            .from_block(cursor)
+            .to_block(chunk_end)
+            .address(UNISWAP_V4_POOL_MANAGER)
+            .event_signature(IUniswapV4PoolManager::Initialize::SIGNATURE_HASH);
+        if let Ok(v4_logs) = provider.get_logs(&v4_filter).await {
+            for log in v4_logs {
+                if log.removed {
+                    continue;
+                }
+                if let Ok(ev) = IUniswapV4PoolManager::Initialize::decode_log(&log.inner) {
+                    if !ev.hooks.is_zero() {
+                        continue; // 仅纳入无 Hook 池，杜绝恶意 Hook 与自定义曲线偏差
+                    }
+                    let c0 = ev.currency0;
+                    let c1 = ev.currency1;
+                    let t0 = if c0.is_zero() { WETH } else { c0 };
+                    if t0 == c1
+                        || dyn_cfg.token_blacklist.contains(&t0)
+                        || dyn_cfg.token_blacklist.contains(&c1)
+                    {
+                        continue;
+                    }
+                    if !hub_tokens.contains(&t0) && !hub_tokens.contains(&c1) {
+                        continue;
+                    }
+                    if let Some(key) =
+                        V4PoolKey::hookless(c0, c1, ev.fee.to::<u32>(), ev.tickSpacing.as_i32())
+                    {
+                        if v4_seen_ids.insert(key.pool_id()) {
+                            v4_init_keys.push(key);
+                        }
+                    }
+                }
+            }
+        }
+
+        cursor = chunk_end.saturating_add(1);
+    }
+
+    // 1. 按近期活跃度降序选取候选池，批量 Multicall3 严格校验 factory() 是否属于官方 6 大工厂
+    let mut ranked: Vec<(Address, u32)> = pool_activity.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.truncate(dyn_cfg.max_pools.saturating_mul(2));
+
+    let mut verified_dynamic_tokens: HashSet<Address> = HashSet::new();
+    let mut dynamic_added = 0usize;
+
+    if !ranked.is_empty() {
+        let mut probe_calls = Vec::with_capacity(ranked.len() * 5);
+        for &(addr, _) in &ranked {
+            probe_calls.push(mc_call(addr, IUniswapV3Pool::factoryCall {}.abi_encode()));
+            probe_calls.push(mc_call(addr, IUniswapV3Pool::token0Call {}.abi_encode()));
+            probe_calls.push(mc_call(addr, IUniswapV3Pool::token1Call {}.abi_encode()));
+            probe_calls.push(mc_call(addr, IUniswapV3Pool::feeCall {}.abi_encode()));
+            probe_calls.push(mc_call(addr, IAerodromeV2Pool::stableCall {}.abi_encode()));
+        }
+
+        if let Ok(probe_res) = multicall3_aggregate(provider, probe_calls).await {
+            for (idx, &(addr, _hits)) in ranked.iter().enumerate() {
+                if dynamic_added >= dyn_cfg.max_pools {
+                    break;
+                }
+                let base = idx * 5;
+                if base + 4 >= probe_res.len()
+                    || !probe_res[base].success
+                    || !probe_res[base + 1].success
+                    || !probe_res[base + 2].success
+                {
+                    continue;
+                }
+                let (Ok(factory), Ok(t0), Ok(t1)) = (
+                    IUniswapV3Pool::factoryCall::abi_decode_returns(&probe_res[base].returnData),
+                    IUniswapV3Pool::token0Call::abi_decode_returns(&probe_res[base + 1].returnData),
+                    IUniswapV3Pool::token1Call::abi_decode_returns(&probe_res[base + 2].returnData),
+                ) else {
+                    continue;
+                };
+                if t0 == t1
+                    || t0.is_zero()
+                    || t1.is_zero()
+                    || dyn_cfg.token_blacklist.contains(&t0)
+                    || dyn_cfg.token_blacklist.contains(&t1)
+                {
+                    continue;
+                }
+                // 至少一侧连接到核心枢纽币，才能形成可定价、可跨所闭环
+                if !hub_tokens.contains(&t0) && !hub_tokens.contains(&t1) {
+                    continue;
+                }
+
+                let kind_opt = if factory == UNISWAP_V2_FACTORY {
+                    Some(DiscoveredKind::UniV2)
+                } else if factory == AERODROME_V2_FACTORY {
+                    let stable = probe_res[base + 4]
+                        .success
+                        .then(|| {
+                            IAerodromeV2Pool::stableCall::abi_decode_returns(
+                                &probe_res[base + 4].returnData,
+                            )
+                            .ok()
+                        })
+                        .flatten()
+                        .unwrap_or(false);
+                    Some(DiscoveredKind::AeroV2 { stable })
+                } else if factory == AERODROME_CL_FACTORY {
+                    Some(DiscoveredKind::AeroCL)
+                } else if factory == UNISWAP_V3_FACTORY
+                    || factory == PANCAKE_V3_FACTORY
+                    || factory == SUSHI_V3_FACTORY
+                {
+                    let fee_opt = probe_res[base + 3]
+                        .success
+                        .then(|| {
+                            IUniswapV3Pool::feeCall::abi_decode_returns(
+                                &probe_res[base + 3].returnData,
+                            )
+                            .ok()
+                            .map(|f| f.to::<u32>())
+                        })
+                        .flatten();
+                    fee_opt.map(|fee_pips| {
+                        if factory == PANCAKE_V3_FACTORY {
+                            DiscoveredKind::PancakeV3 { fee_pips }
+                        } else if factory == SUSHI_V3_FACTORY {
+                            DiscoveredKind::SushiV3 { fee_pips }
+                        } else {
+                            DiscoveredKind::UniV3 { fee_pips }
+                        }
+                    })
+                } else {
+                    None // 非官方白名单工厂池一律拒绝，防范伪造合约
+                };
+
+                if let Some(kind) = kind_opt {
+                    if existing_addrs.insert(addr) {
+                        discovered.push(DiscoveredPool { address: addr, kind });
+                        dynamic_added += 1;
+                        if !hub_tokens.contains(&t0) {
+                            verified_dynamic_tokens.insert(t0);
+                        }
+                        if !hub_tokens.contains(&t1) {
+                            verified_dynamic_tokens.insert(t1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 纳入动态发现的 Uniswap V4 无 Hook 池
+    for key in v4_init_keys {
+        let synth_addr = key.synthetic_address();
+        if existing_addrs.insert(synth_addr) {
+            discovered.push(DiscoveredPool {
+                address: synth_addr,
+                kind: DiscoveredKind::UniV4 { key },
+            });
+            let t0 = key.graph_token0();
+            let t1 = key.graph_token1();
+            if !hub_tokens.contains(&t0) {
+                verified_dynamic_tokens.insert(t0);
+            }
+            if !hub_tokens.contains(&t1) {
+                verified_dynamic_tokens.insert(t1);
+            }
+            dynamic_added += 1;
+        }
+    }
+
+    // 3. 跨所联动扩展：对每个动态发现的新活跃长尾代币，补全其在全 7 所（含 Uniswap V4）的 WETH/USDC 对应池
+    if !verified_dynamic_tokens.is_empty() {
+        let new_tokens: Vec<Address> = verified_dynamic_tokens.into_iter().take(40).collect();
+        let extra_pairs = build_expanded_token_pairs(&[], &new_tokens, &dyn_cfg.token_blacklist);
+        if let Ok(cross_dex_pools) = discover_pools(provider, &extra_pairs).await {
+            for p in cross_dex_pools {
+                if existing_addrs.insert(p.address) {
+                    discovered.push(p);
+                    dynamic_added += 1;
+                }
+            }
+        }
+    }
+
+    info!(
+        total_discovered = discovered.len(),
+        dynamic_added,
+        lookback_blocks = dyn_cfg.lookback_blocks,
+        "[DYNAMIC DISCOVERY] Completed active pool & long-tail token discovery across 7 DEX protocols (incl. Uniswap V4)"
+    );
+
+    Ok(discovered)
+}
+
+/// 清理仅存在单个活跃池的孤立动态代币（单池代币无法形成任何套利闭环，清理后可防止冷门孤立池污染图规模）
+pub fn prune_isolated_dynamic_tokens(
+    store: &mut PoolStore,
+    core_tokens: &HashSet<Address>,
+) -> usize {
+    let mut removed_total = 0usize;
+    loop {
+        let mut token_degree: HashMap<Address, usize> = HashMap::new();
+        for pool in store.all_pools() {
+            *token_degree.entry(pool.token0()).or_insert(0) += 1;
+            *token_degree.entry(pool.token1()).or_insert(0) += 1;
+        }
+        let before = store.len();
+        store.retain(|_, pool| {
+            let t0 = pool.token0();
+            let t1 = pool.token1();
+            let t0_ok = core_tokens.contains(&t0) || token_degree.get(&t0).copied().unwrap_or(0) >= 2;
+            let t1_ok = core_tokens.contains(&t1) || token_degree.get(&t1).copied().unwrap_or(0) >= 2;
+            t0_ok && t1_ok
+        });
+        let dropped = before.saturating_sub(store.len());
+        removed_total += dropped;
+        if dropped == 0 {
+            break;
+        }
+    }
+    removed_total
 }
 
 /// Phase 2 + Phase 3：锚定单一链上块高 `snapshot_block`，并发拉取全部池子状态（Reserves/slot0/liquidity）与 V3/CL 周边 Tick 深度，
@@ -446,13 +879,24 @@ pub async fn load_pools_snapshot_from_discovered<P: Provider + Clone>(
                 state_calls.push(mc_call(addr, IPancakeV3Pool::liquidityCall {}.abi_encode()));
                 state_calls.push(mc_call(addr, IPancakeV3Pool::slot0Call {}.abi_encode()));
             }
+            DiscoveredKind::UniV4 { key } => {
+                let pool_id = key.pool_id();
+                state_calls.push(mc_call(
+                    UNISWAP_V4_STATE_VIEW,
+                    IUniswapV4StateView::getSlot0Call { poolId: pool_id }.abi_encode(),
+                ));
+                state_calls.push(mc_call(
+                    UNISWAP_V4_STATE_VIEW,
+                    IUniswapV4StateView::getLiquidityCall { poolId: pool_id }.abi_encode(),
+                ));
+            }
         }
         state_spans.push((addr, kind, start, state_calls.len()));
     }
 
     let state_results = multicall3_aggregate_at_block(provider, state_calls, pin_block).await?;
     let mut store = PoolStore::new();
-    let mut v3_tick_targets: Vec<(Address, DexProtocol, i32, i32)> = Vec::new();
+    let mut v3_tick_targets: Vec<(Address, DexProtocol, i32, i32, Option<B256>)> = Vec::new();
 
     for (addr, kind, start, end) in state_spans {
         let slice = &state_results[start..end];
@@ -543,7 +987,7 @@ pub async fn load_pools_snapshot_from_discovered<P: Provider + Clone>(
                     );
                     if is_viable_v3_pool(&pool) {
                         if tick_spacing > 0 {
-                            v3_tick_targets.push((addr, proto, tick_spacing, cur_tick));
+                            v3_tick_targets.push((addr, proto, tick_spacing, cur_tick, None));
                         }
                         store.upsert(DexPool::UniswapV3(pool));
                     }
@@ -606,6 +1050,7 @@ pub async fn load_pools_snapshot_from_discovered<P: Provider + Clone>(
                                 DexProtocol::AerodromeSlipstream,
                                 tick_spacing,
                                 cur_tick,
+                                None,
                             ));
                         }
                         store.upsert(DexPool::UniswapV3(pool));
@@ -643,8 +1088,56 @@ pub async fn load_pools_snapshot_from_discovered<P: Provider + Clone>(
                                 DexProtocol::PancakeV3,
                                 tick_spacing,
                                 cur_tick,
+                                None,
                             ));
                         }
+                        store.upsert(DexPool::UniswapV3(pool));
+                    }
+                }
+            }
+            DiscoveredKind::UniV4 { key } => {
+                if slice.len() == 2 && slice[0].success && slice[1].success {
+                    let (Ok(s0), Ok(liq)) = (
+                        IUniswapV4StateView::getSlot0Call::abi_decode_returns(&slice[0].returnData),
+                        IUniswapV4StateView::getLiquidityCall::abi_decode_returns(
+                            &slice[1].returnData,
+                        ),
+                    ) else {
+                        continue;
+                    };
+                    let cur_tick = s0.tick.as_i32();
+                    let lp_fee = s0.lpFee.to::<u32>();
+                    let eff_fee = if lp_fee > 0 && lp_fee < 1_000_000 {
+                        lp_fee
+                    } else {
+                        key.fee
+                    };
+                    let pool = UniV3Pool::new_uniswap_v4(
+                        key,
+                        eff_fee,
+                        U256::from(s0.sqrtPriceX96),
+                        cur_tick,
+                        liq,
+                    );
+                    if is_viable_v3_pool(&pool) {
+                        let pool_id = key.pool_id();
+                        if key.tick_spacing > 0 {
+                            v3_tick_targets.push((
+                                pool.address,
+                                DexProtocol::UniswapV4,
+                                key.tick_spacing,
+                                cur_tick,
+                                Some(pool_id),
+                            ));
+                        }
+                        debug!(
+                            protocol = "UniV4",
+                            pool_id = %pool_id,
+                            native0 = key.is_native0(),
+                            fee = eff_fee,
+                            tick_spacing = key.tick_spacing,
+                            "Loaded active Uniswap V4 pool"
+                        );
                         store.upsert(DexPool::UniswapV3(pool));
                     }
                 }
@@ -652,20 +1145,37 @@ pub async fn load_pools_snapshot_from_discovered<P: Provider + Clone>(
         }
     }
 
-    // -------------------- Phase 3: 并发 Multicall3 批量拉取全部 V3/CL 池周边 TickBitmap 与 ticks()（同块锚定） --------------------
+    // 清理仅存在 1 个活跃池的孤立长尾动态代币（无法形成闭环，提前裁剪降低 Tick 拉取与寻优开销）
+    let mut core_tokens = base_hub_tokens();
+    for (a, b) in default_base_token_pairs() {
+        core_tokens.insert(a);
+        core_tokens.insert(b);
+    }
+    let pruned_isolated = prune_isolated_dynamic_tokens(&mut store, &core_tokens);
+    if pruned_isolated > 0 {
+        v3_tick_targets.retain(|(addr, _, _, _, _)| store.get(addr).is_some());
+        debug!(
+            pruned_isolated,
+            remaining_pools = store.len(),
+            "Pruned single-pool isolated dynamic tokens before V3/V4 tick loading"
+        );
+    }
+
+    // -------------------- Phase 3: 并发 Multicall3 批量拉取全部 V3/CL/V4 池周边 TickBitmap 与 ticks()（同块锚定） --------------------
     if !v3_tick_targets.is_empty() {
         if let Err(e) =
             batch_load_v3_ticks_multicall(provider, &mut store, &v3_tick_targets, pin_block).await
         {
-            warn!(error = %e, "Batch Multicall3 V3 tick loading partially failed");
+            warn!(error = %e, "Batch Multicall3 V3/V4 tick loading partially failed");
         }
     }
 
     info!(
         snapshot_block,
         total_pools = store.len(),
-        v3_cl_pools = v3_tick_targets.len(),
-        "Concurrent block-pinned Multicall3 pool snapshot completed (Uniswap + Aerodrome + PancakeV3 + SushiV3)"
+        v3_cl_v4_pools = v3_tick_targets.len(),
+        v4_pools = store.v4_pool_ids().len(),
+        "Concurrent block-pinned Multicall3 pool snapshot completed (UniV2/V3/V4 + Aerodrome + PancakeV3 + SushiV3)"
     );
     Ok((store, snapshot_block))
 }
@@ -680,35 +1190,47 @@ pub async fn load_initial_pools<P: Provider + Clone>(
     Ok(store)
 }
 
-/// 通过并发 Multicall3 两阶段批量加载一组 V3/CL 池子的周边 Tick 深度与安全边界（支持块高锚定）
+/// 通过并发 Multicall3 两阶段批量加载一组 V3/CL/V4 池子的周边 Tick 深度与安全边界（支持块高锚定）
 async fn batch_load_v3_ticks_multicall<P: Provider + Clone>(
     provider: &P,
     store: &mut PoolStore,
-    targets: &[(Address, DexProtocol, i32, i32)],
+    targets: &[(Address, DexProtocol, i32, i32, Option<B256>)],
     block_id: Option<BlockId>,
 ) -> Result<()> {
     // Stage 3a: 按 tick_spacing 动态扫描周边 3~5 个 tickBitmap word
     let mut bitmap_calls = Vec::with_capacity(targets.len() * 3);
     let mut bitmap_meta = Vec::with_capacity(targets.len());
 
-    for &(addr, proto, tick_spacing, current_tick) in targets {
+    for &(addr, proto, tick_spacing, current_tick, v4_pool_id) in targets {
         let compressed = current_tick.div_euclid(tick_spacing);
         let center_word = (compressed >> 8) as i16;
         let (max_per_side, word_radius) = tick_window_params_for_spacing(tick_spacing);
         let words = build_bitmap_word_window(center_word, word_radius);
         let start = bitmap_calls.len();
         for &w in &words {
-            let call_data = match proto {
-                DexProtocol::AerodromeSlipstream => {
-                    IAerodromeCLPool::tickBitmapCall { wordPosition: w }.abi_encode()
+            match (proto, v4_pool_id) {
+                (DexProtocol::UniswapV4, Some(pool_id)) => {
+                    let call_data = IUniswapV4StateView::getTickBitmapCall {
+                        poolId: pool_id,
+                        tick: w,
+                    }
+                    .abi_encode();
+                    bitmap_calls.push(mc_call(UNISWAP_V4_STATE_VIEW, call_data));
                 }
-                _ => IUniswapV3Pool::tickBitmapCall { wordPosition: w }.abi_encode(),
-            };
-            bitmap_calls.push(mc_call(addr, call_data));
+                (DexProtocol::AerodromeSlipstream, _) => {
+                    let call_data = IAerodromeCLPool::tickBitmapCall { wordPosition: w }.abi_encode();
+                    bitmap_calls.push(mc_call(addr, call_data));
+                }
+                _ => {
+                    let call_data = IUniswapV3Pool::tickBitmapCall { wordPosition: w }.abi_encode();
+                    bitmap_calls.push(mc_call(addr, call_data));
+                }
+            }
         }
         bitmap_meta.push((
             addr,
             proto,
+            v4_pool_id,
             tick_spacing,
             current_tick,
             center_word,
@@ -720,19 +1242,32 @@ async fn batch_load_v3_ticks_multicall<P: Provider + Clone>(
 
     let bitmap_results = multicall3_aggregate_at_block(provider, bitmap_calls, block_id).await?;
 
-    // Stage 3b: 解码全部 bitmap 并合并所有 ticks(int24) 查询进下一批并发 Multicall3
+    // Stage 3b: 解码全部 bitmap 并合并所有 ticks(int24) / StateView.getTickInfo 查询进下一批并发 Multicall3
     let mut tick_calls: Vec<IMulticall3::Call3> = Vec::new();
     let mut pool_tick_spans: Vec<(Address, DexProtocol, i32, (i32, i32), Vec<i32>, usize)> =
         Vec::new();
 
-    for (addr, proto, tick_spacing, current_tick, center_word, max_per_side, words, start) in
-        bitmap_meta
+    for (
+        addr,
+        proto,
+        v4_pool_id,
+        tick_spacing,
+        current_tick,
+        center_word,
+        max_per_side,
+        words,
+        start,
+    ) in bitmap_meta
     {
         let mut bitmaps = Vec::with_capacity(words.len());
         for (offset, &w) in words.iter().enumerate() {
             let r = &bitmap_results[start + offset];
             if r.success {
                 let decoded = match proto {
+                    DexProtocol::UniswapV4 => {
+                        IUniswapV4StateView::getTickBitmapCall::abi_decode_returns(&r.returnData)
+                            .ok()
+                    }
                     DexProtocol::AerodromeSlipstream => {
                         IAerodromeCLPool::tickBitmapCall::abi_decode_returns(&r.returnData).ok()
                     }
@@ -758,13 +1293,24 @@ async fn batch_load_v3_ticks_multicall<P: Provider + Clone>(
             let Ok(tick_i24) = I24::try_from(t) else {
                 continue;
             };
-            let call_data = match proto {
-                DexProtocol::AerodromeSlipstream => {
-                    IAerodromeCLPool::ticksCall { tick: tick_i24 }.abi_encode()
+            match (proto, v4_pool_id) {
+                (DexProtocol::UniswapV4, Some(pool_id)) => {
+                    let call_data = IUniswapV4StateView::getTickInfoCall {
+                        poolId: pool_id,
+                        tick: tick_i24,
+                    }
+                    .abi_encode();
+                    tick_calls.push(mc_call(UNISWAP_V4_STATE_VIEW, call_data));
                 }
-                _ => IUniswapV3Pool::ticksCall { tick: tick_i24 }.abi_encode(),
-            };
-            tick_calls.push(mc_call(addr, call_data));
+                (DexProtocol::AerodromeSlipstream, _) => {
+                    let call_data = IAerodromeCLPool::ticksCall { tick: tick_i24 }.abi_encode();
+                    tick_calls.push(mc_call(addr, call_data));
+                }
+                _ => {
+                    let call_data = IUniswapV3Pool::ticksCall { tick: tick_i24 }.abi_encode();
+                    tick_calls.push(mc_call(addr, call_data));
+                }
+            }
             valid_ticks.push(t);
         }
         pool_tick_spans.push((addr, proto, current_tick, bounds, valid_ticks, span_start));
@@ -780,6 +1326,12 @@ async fn batch_load_v3_ticks_multicall<P: Provider + Clone>(
                 continue;
             }
             let liq_net_opt = match proto {
+                DexProtocol::UniswapV4 => {
+                    IUniswapV4StateView::getTickInfoCall::abi_decode_returns(&r.returnData)
+                        .ok()
+                        .filter(|info| info.liquidityGross > 0)
+                        .map(|info| info.liquidityNet)
+                }
                 DexProtocol::AerodromeSlipstream => {
                     IAerodromeCLPool::ticksCall::abi_decode_returns(&r.returnData)
                         .ok()
@@ -830,11 +1382,12 @@ pub fn extract_initialized_ticks_from_bitmap(
     ticks
 }
 
-/// 运行时热补拉指定 V3 / Aerodrome Slipstream 池当前 Tick 周边的初始化 Tick 深度与安全边界（基于并发 Multicall3，仅 2 次 RPC）
+/// 运行时热补拉指定 V3 / Aerodrome Slipstream / Uniswap V4 池当前 Tick 周边的初始化 Tick 深度与安全边界（基于并发 Multicall3，仅 2 次 RPC）
 pub async fn refresh_v3_pool_ticks<P: Provider + Clone>(
     provider: &P,
     protocol: DexProtocol,
     pool_address: Address,
+    v4_pool_id: Option<B256>,
     tick_spacing: i32,
     current_tick: i32,
 ) -> Result<(BTreeMap<i32, i128>, (i32, i32))> {
@@ -845,14 +1398,23 @@ pub async fn refresh_v3_pool_ticks<P: Provider + Clone>(
 
     let bitmap_calls: Vec<IMulticall3::Call3> = words
         .iter()
-        .map(|&w| {
-            let call_data = match protocol {
-                DexProtocol::AerodromeSlipstream => {
-                    IAerodromeCLPool::tickBitmapCall { wordPosition: w }.abi_encode()
+        .map(|&w| match (protocol, v4_pool_id) {
+            (DexProtocol::UniswapV4, Some(pool_id)) => mc_call(
+                UNISWAP_V4_STATE_VIEW,
+                IUniswapV4StateView::getTickBitmapCall {
+                    poolId: pool_id,
+                    tick: w,
                 }
-                _ => IUniswapV3Pool::tickBitmapCall { wordPosition: w }.abi_encode(),
-            };
-            mc_call(pool_address, call_data)
+                .abi_encode(),
+            ),
+            (DexProtocol::AerodromeSlipstream, _) => mc_call(
+                pool_address,
+                IAerodromeCLPool::tickBitmapCall { wordPosition: w }.abi_encode(),
+            ),
+            _ => mc_call(
+                pool_address,
+                IUniswapV3Pool::tickBitmapCall { wordPosition: w }.abi_encode(),
+            ),
         })
         .collect();
 
@@ -861,6 +1423,9 @@ pub async fn refresh_v3_pool_ticks<P: Provider + Clone>(
     for (&w, r) in words.iter().zip(bm_res.iter()) {
         if r.success {
             let decoded = match protocol {
+                DexProtocol::UniswapV4 => {
+                    IUniswapV4StateView::getTickBitmapCall::abi_decode_returns(&r.returnData).ok()
+                }
                 DexProtocol::AerodromeSlipstream => {
                     IAerodromeCLPool::tickBitmapCall::abi_decode_returns(&r.returnData).ok()
                 }
@@ -886,13 +1451,30 @@ pub async fn refresh_v3_pool_ticks<P: Provider + Clone>(
         let Ok(tick_i24) = I24::try_from(t) else {
             continue;
         };
-        let call_data = match protocol {
-            DexProtocol::AerodromeSlipstream => {
-                IAerodromeCLPool::ticksCall { tick: tick_i24 }.abi_encode()
+        match (protocol, v4_pool_id) {
+            (DexProtocol::UniswapV4, Some(pool_id)) => {
+                tick_calls.push(mc_call(
+                    UNISWAP_V4_STATE_VIEW,
+                    IUniswapV4StateView::getTickInfoCall {
+                        poolId: pool_id,
+                        tick: tick_i24,
+                    }
+                    .abi_encode(),
+                ));
             }
-            _ => IUniswapV3Pool::ticksCall { tick: tick_i24 }.abi_encode(),
-        };
-        tick_calls.push(mc_call(pool_address, call_data));
+            (DexProtocol::AerodromeSlipstream, _) => {
+                tick_calls.push(mc_call(
+                    pool_address,
+                    IAerodromeCLPool::ticksCall { tick: tick_i24 }.abi_encode(),
+                ));
+            }
+            _ => {
+                tick_calls.push(mc_call(
+                    pool_address,
+                    IUniswapV3Pool::ticksCall { tick: tick_i24 }.abi_encode(),
+                ));
+            }
+        }
         valid_ticks.push(t);
     }
 
@@ -903,6 +1485,12 @@ pub async fn refresh_v3_pool_ticks<P: Provider + Clone>(
             continue;
         }
         let liq_net_opt = match protocol {
+            DexProtocol::UniswapV4 => {
+                IUniswapV4StateView::getTickInfoCall::abi_decode_returns(&r.returnData)
+                    .ok()
+                    .filter(|info| info.liquidityGross > 0)
+                    .map(|info| info.liquidityNet)
+            }
             DexProtocol::AerodromeSlipstream => {
                 IAerodromeCLPool::ticksCall::abi_decode_returns(&r.returnData)
                     .ok()
@@ -1035,5 +1623,66 @@ mod tests {
         assert_eq!(min_b, 0); // word 0 起点
         assert_eq!(max_b, 3 * 256 - 1); // word 2 终点 (767)
         assert_eq!(ticks, vec![10, 256 + 5]);
+    }
+
+    #[test]
+    fn test_build_v4_candidate_keys_includes_native_eth_and_erc20_tiers() {
+        let keys = build_v4_candidate_keys(&[(WETH, USDC)]);
+        // WETH/USDC 应同时生成 ERC20(WETH,USDC) 与 Native(ETH=0,USDC) 各 4 档 = 8 个无 Hook 候选键
+        assert_eq!(keys.len(), 8);
+        assert!(keys.iter().any(|k| k.is_native0() && k.currency1 == USDC));
+        assert!(keys
+            .iter()
+            .any(|k| !k.is_native0() && k.currency0 == WETH && k.currency1 == USDC));
+        // 验证 pack_meta_address 与合约 _unpackV4Meta 逐位对齐
+        let native_key = keys
+            .iter()
+            .find(|k| k.is_native0() && k.fee == 500 && k.tick_spacing == 10)
+            .unwrap();
+        let meta = native_key.pack_meta_address();
+        let b = meta.as_slice();
+        assert_eq!(&b[0..3], &[0x00, 0x01, 0xf4]); // 500 = 0x0001f4
+        assert_eq!(&b[3..6], &[0x00, 0x00, 0x0a]); // 10 = 0x00000a
+        assert_eq!(b[6], 1); // isNative0 = true
+    }
+
+    #[test]
+    fn test_prune_isolated_dynamic_tokens_removes_single_pool_token_keeps_multi_pool() {
+        use alloy::primitives::address;
+        let core = base_hub_tokens();
+        let good_dyn = address!("1000000000000000000000000000000000000001");
+        let isolated_dyn = address!("2000000000000000000000000000000000000002");
+
+        let mut store = PoolStore::new();
+        // good_dyn 有 2 个池（可跨所闭环）
+        store.upsert(DexPool::UniswapV2(UniV2Pool::new(
+            address!("00000000000000000000000000000000000000a1"),
+            WETH,
+            good_dyn,
+            U256::from(100u64),
+            U256::from(100u64),
+        )));
+        store.upsert(DexPool::UniswapV2(UniV2Pool::new(
+            address!("00000000000000000000000000000000000000a2"),
+            USDC,
+            good_dyn,
+            U256::from(100u64),
+            U256::from(100u64),
+        )));
+        // isolated_dyn 仅 1 个池（无法闭环，应被自动裁剪）
+        store.upsert(DexPool::UniswapV2(UniV2Pool::new(
+            address!("00000000000000000000000000000000000000b1"),
+            WETH,
+            isolated_dyn,
+            U256::from(100u64),
+            U256::from(100u64),
+        )));
+
+        let dropped = prune_isolated_dynamic_tokens(&mut store, &core);
+        assert_eq!(dropped, 1);
+        assert_eq!(store.len(), 2);
+        assert!(store
+            .get(&address!("00000000000000000000000000000000000000b1"))
+            .is_none());
     }
 }

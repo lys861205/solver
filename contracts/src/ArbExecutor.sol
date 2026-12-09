@@ -10,6 +10,7 @@ interface IERC20 {
 }
 
 interface IWETH is IERC20 {
+    function deposit() external payable;
     function withdraw(uint256 wad) external;
 }
 
@@ -35,6 +36,31 @@ interface IUniswapV3Pool {
         uint160 sqrtPriceLimitX96,
         bytes calldata data
     ) external returns (int256 amount0, int256 amount1);
+}
+
+/// @notice Uniswap V4 Singleton PoolManager 最小执行接口（Flash Accounting + unlockCallback）
+struct V4PoolKey {
+    address currency0;
+    address currency1;
+    uint24 fee;
+    int24 tickSpacing;
+    address hooks;
+}
+
+struct V4SwapParams {
+    bool zeroForOne;
+    int256 amountSpecified; // < 0 表示 exactInput，> 0 表示 exactOutput
+    uint160 sqrtPriceLimitX96;
+}
+
+interface IPoolManager {
+    function unlock(bytes calldata data) external returns (bytes memory);
+    function swap(V4PoolKey memory key, V4SwapParams memory params, bytes calldata hookData)
+        external
+        returns (int256 swapDelta);
+    function take(address currency, address to, uint256 amount) external;
+    function sync(address currency) external;
+    function settle() external payable returns (uint256 paid);
 }
 
 /// @notice UniswapX Reactor 标准结构体与接口（兼容 Base PriorityOrderReactor）
@@ -89,6 +115,8 @@ contract ArbExecutor {
     uint8 public constant PROTOCOL_UNI_V2 = 0;
     uint8 public constant PROTOCOL_UNI_V3 = 1; // 同时兼容 Uniswap V3 / Aerodrome Slipstream CL / PancakeV3 / SushiV3
     uint8 public constant PROTOCOL_AERO_V2 = 2;
+    uint8 public constant PROTOCOL_UNI_V4 = 3; // Uniswap V4 Singleton PoolManager（41B 步长内 pool 槽位打包 fee/tickSpacing/isNative0）
+    uint8 public constant PROTOCOL_UNI_V3_NESTED = 4; // 纯 V3/CL 逆序嵌套 Flash Swap（内层池直转外层池，每跳省 ~25k-35k gas）
 
     /// @dev 紧凑二进制路由每跳固定 41 字节：[pool(20B) | flags(1B: bit0=zeroForOne, bits1..7=protocol) | tokenOut(20B)]
     uint256 internal constant PACKED_STEP_SIZE = 41;
@@ -125,6 +153,9 @@ contract ArbExecutor {
         0x000000001Ec5656dcdB24D90DFa42742738De729;
     /// @notice Base 官方 WETH 合约地址（热钱包 Gas 自补充默认解包资产）
     address public constant BASE_WETH = 0x4200000000000000000000000000000000000006;
+    /// @notice Base 官方 Uniswap V4 Singleton PoolManager 地址
+    address public constant BASE_UNISWAP_V4_POOL_MANAGER =
+        0x498581fF718922c3f8e6A244956aF099B2652b2b;
 
     // 注意：槽位 0..4 严格与本地 revm HotMemDb::inject_arb_executor 对齐，新增状态仅追加于槽位 5+ 或打包于槽位 3 剩余 96 bit
     address public owner; // slot 0
@@ -145,6 +176,8 @@ contract ArbExecutor {
     uint128 public gasRefillTrigger; // slot 6 (128b，0 时默认取 gasRefillTarget / 2)
     /// @notice 多热钱包并发池授权白名单（槽位 7，仅 Owner 可配置，消除单 EOA Nonce 队头阻塞）
     mapping(address => bool) public allowedOperators; // slot 7
+    /// @notice Uniswap V4 Singleton PoolManager 地址（槽位 8，构造函数默认设为 Base 官方 PoolManager）
+    address public v4PoolManager; // slot 8
 
     // EIP-1153 Transient Storage 回调防伪装锁与嵌套额度上限（Cancun/Base 原生支持，每次读写仅 ~100 gas）
     address private transient _activeFlashPool;
@@ -154,7 +187,9 @@ contract ArbExecutor {
     uint256 private transient _activeFlashOutBefore;
     uint256 private transient _activeBaseBalBefore;
     address private transient _activeReactor;
-    uint8 private transient _callbackMode; // 0 = legacy SwapStep[], 1 = compact packed, 2 = compact packed + Hop1 prefunded
+    address private transient _activeV4Manager;
+    bool private transient _inV4Unlock;
+    uint8 private transient _callbackMode; // 0 = legacy SwapStep[], 1 = compact packed, 2 = compact packed + Hop1 prefunded, 3 = V4 Flash Arb, 4 = Nested V4 Single Swap
     // H-1 修复：Flash 回调参数与 callbackData 指纹全部落瞬态存储，回调不再信任池子传入的 data 参数
     bytes32 private transient _flashDataHash;
     address private transient _flashBaseToken;
@@ -162,11 +197,19 @@ contract ArbExecutor {
     uint256 private transient _flashAmountOwed;
     uint256 private transient _flashMinProfit;
 
+    /// @dev 入口前置状态校验类型（单字打包进 `uint256 stateGuard` 的高 8 位，用于被抢跑时 ~26k gas 早退）
+    uint8 internal constant GUARD_NONE = 0;
+    uint8 internal constant GUARD_V3_SQRT_PRICE_GTE = 1; // zeroForOne=true: 要求 slot0.sqrtPriceX96 >= limit
+    uint8 internal constant GUARD_V3_SQRT_PRICE_LTE = 2; // zeroForOne=false: 要求 slot0.sqrtPriceX96 <= limit
+    uint8 internal constant GUARD_V2_RATIO_GTE = 3; // zeroForOne=true: 要求 r1 * den >= num * r0
+    uint8 internal constant GUARD_V2_RATIO_LTE = 4; // zeroForOne=false: 要求 r1 * den <= num * r0
+
     error Unauthorized();
     error InvalidSteps();
     error InvalidCallback();
     error InsufficientProfit(uint256 actualProfit, uint256 minProfit);
     error Expired(uint256 currentBlock, uint256 maxBlockNumber);
+    error StateStale();
     error TransferFailed();
     error GasRefillNotNeeded();
     error GasRefillCooldownActive(uint256 nextAllowedAt);
@@ -187,6 +230,7 @@ contract ArbExecutor {
         uint48 cooldownSeconds
     );
     event OperatorGasRefilled(address indexed operator, uint256 amountWei, uint256 newBalanceWei);
+    event V4PoolManagerUpdated(address indexed previousManager, address indexed newManager);
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert Unauthorized();
@@ -204,6 +248,7 @@ contract ArbExecutor {
         owner = msg.sender;
         operator = msg.sender;
         gasRefillWeth = BASE_WETH;
+        v4PoolManager = BASE_UNISWAP_V4_POOL_MANAGER;
         allowedReactors[BASE_PRIORITY_ORDER_REACTOR] = true;
         emit ReactorAllowedUpdated(BASE_PRIORITY_ORDER_REACTOR, true);
     }
@@ -229,6 +274,89 @@ contract ArbExecutor {
             revert Expired(block.number, maxBlockNumber);
         }
         profit = _executeArbPackedInternal(baseToken, packedSteps, amountIn, minProfit);
+    }
+
+    /// @notice 带入口前置状态断言的极速紧凑套利入口（高 Bribe PGA 被抢跑时在 ~26k gas 内早退，节省 80%+ Revert Gas）
+    /// @param stateGuard 单字位打包前置状态校验（0 = 禁用）：
+    ///        - bits 248..255: guardType (1=V3 sqrtPrice>=limit, 2=V3 sqrtPrice<=limit, 3=V2 r1/r0>=num/den, 4=V2 r1/r0<=num/den)
+    ///        - bits 240..247: stepIdx（指向 `packedSteps` 中的目标校验跳索引）
+    ///        - guardType 1/2: bits 0..159 = uint160 limitSqrtPriceX96
+    ///        - guardType 3/4: bits 120..239 = uint120 num, bits 0..119 = uint120 den
+    function executeArbPackedGuarded(
+        address baseToken,
+        bytes calldata packedSteps,
+        uint256 amountIn,
+        uint256 minProfit,
+        uint64 maxBlockNumber,
+        uint256 stateGuard
+    ) external onlyOperator returns (uint256 profit) {
+        if (maxBlockNumber != 0 && block.number > maxBlockNumber) {
+            revert Expired(block.number, maxBlockNumber);
+        }
+        if (stateGuard != 0) {
+            _checkStateGuard(packedSteps, stateGuard);
+        }
+        profit = _executeArbPackedInternal(baseToken, packedSteps, amountIn, minProfit);
+    }
+
+    /// @dev 入口轻量只读状态断言：若目标池价格已被前序交易大幅打回，在发起昂贵 Flash Swap 前直接 Revert `StateStale()`。
+    ///      赢单路径下此次 `staticcall` 会预热目标池的 `slot0`/`reserves` 存储槽，净增 Gas 极低（~1.5k gas）。
+    function _checkStateGuard(bytes calldata packedSteps, uint256 stateGuard) internal view {
+        uint8 guardType = uint8(stateGuard >> 248);
+        if (guardType == GUARD_NONE) return;
+
+        uint256 stepIdx = (stateGuard >> 240) & 0xff;
+        uint256 offset;
+        unchecked {
+            offset = stepIdx * PACKED_STEP_SIZE;
+        }
+        if (offset + PACKED_STEP_SIZE > packedSteps.length) revert InvalidSteps();
+
+        (address pool, uint8 proto,,) = _decodePackedStep(packedSteps, offset);
+        if (guardType == GUARD_V3_SQRT_PRICE_GTE || guardType == GUARD_V3_SQRT_PRICE_LTE) {
+            if (proto != PROTOCOL_UNI_V3 && proto != PROTOCOL_UNI_V3_NESTED) return;
+            uint160 sqrtPriceX96;
+            bool ok;
+            assembly ("memory-safe") {
+                mstore(0x00, 0x3850c7bd00000000000000000000000000000000000000000000000000000000) // slot0()
+                let success := staticcall(gas(), pool, 0x00, 0x04, 0x00, 0x20)
+                ok := and(success, gt(returndatasize(), 0x1f))
+                sqrtPriceX96 := and(mload(0x00), 0xffffffffffffffffffffffffffffffffffffffff)
+            }
+            if (!ok || sqrtPriceX96 == 0) return;
+            uint160 limit = uint160(stateGuard);
+            if (guardType == GUARD_V3_SQRT_PRICE_GTE) {
+                if (sqrtPriceX96 < limit) revert StateStale();
+            } else {
+                if (sqrtPriceX96 > limit) revert StateStale();
+            }
+        } else if (guardType == GUARD_V2_RATIO_GTE || guardType == GUARD_V2_RATIO_LTE) {
+            if (proto != PROTOCOL_UNI_V2 && proto != PROTOCOL_AERO_V2) return;
+            uint256 r0;
+            uint256 r1;
+            bool ok;
+            assembly ("memory-safe") {
+                mstore(0x00, 0x0902f1ac00000000000000000000000000000000000000000000000000000000) // getReserves()
+                let success := staticcall(gas(), pool, 0x00, 0x04, 0x00, 0x40)
+                ok := and(success, gt(returndatasize(), 0x3f))
+                r0 := mload(0x00)
+                r1 := mload(0x20)
+            }
+            if (!ok || r0 == 0 || r1 == 0) return;
+            // 仅在储备落入 uint128 安全区间内执行无溢出交叉乘法（uint128 * uint120 < 2^248 < 2^256）
+            if (r0 > type(uint128).max || r1 > type(uint128).max) return;
+            uint256 mask120 = (uint256(1) << 120) - 1;
+            uint256 num = (stateGuard >> 120) & mask120;
+            uint256 den = stateGuard & mask120;
+            if (num == 0 || den == 0) return;
+            unchecked {
+                if (guardType == GUARD_V2_RATIO_GTE) {
+                    if (r1 * den < num * r0) revert StateStale();
+                } else {
+                    if (r1 * den > num * r0) revert StateStale();
+                }
+            }
+        }
     }
 
     /// @notice 仅限本合约内部 `try/catch` 自调用，用于批量套利子项失败隔离
@@ -303,58 +431,105 @@ contract ArbExecutor {
             _decodePackedStep(packedSteps, 0);
         (address secondPool, uint8 secondProto,,) = _decodePackedStep(packedSteps, PACKED_STEP_SIZE);
         (,,, address lastTokenOut) = _decodePackedStep(packedSteps, stepsLen - PACKED_STEP_SIZE);
-        if (lastTokenOut != baseToken || firstTokenOut == baseToken) revert InvalidSteps();
 
-        // 若第 0 跳为 V3/CL 且第 1 跳为 V2/AeroV2：直接由 V3 池把产出转入第 1 跳池子，省去一整次中转 ERC20 transfer（省 ~25k-35k gas）
-        bool directToSecond = (firstProto == PROTOCOL_UNI_V3)
-            && (secondProto == PROTOCOL_UNI_V2 || secondProto == PROTOCOL_AERO_V2);
-
-        uint256 baseBalBefore = IERC20(baseToken).balanceOf(address(this));
-
-        // 紧凑回调负载：[baseToken(20B) | firstTokenOut(20B) | amountIn(32B) | minProfit(32B) | remainingSteps]
-        bytes memory callbackData = abi.encodePacked(
-            baseToken, firstTokenOut, amountIn, minProfit, packedSteps[PACKED_STEP_SIZE:]
-        );
-
-        _flashDataHash = keccak256(callbackData);
-        _flashBaseToken = baseToken;
-        _flashNextTokenIn = firstTokenOut;
-        _flashAmountOwed = amountIn;
-        _flashMinProfit = minProfit;
-
-        _activeFlashPool = firstPool;
-        _activeBaseBalBefore = baseBalBefore;
-        if (directToSecond) {
-            _activeFlashOutBefore = 0;
-            _callbackMode = 2;
+        bool isV3Nested = (firstProto == PROTOCOL_UNI_V3_NESTED);
+        if (isV3Nested) {
+            // 逆序嵌套模式：step[0] 为末跳（输出 baseToken），step[N-1] 为首跳（消耗 baseToken 输出中间币）
+            if (
+                firstTokenOut != baseToken || lastTokenOut == baseToken
+                    || amountIn > uint256(type(int256).max)
+            ) {
+                revert InvalidSteps();
+            }
         } else {
-            _activeFlashOutBefore = IERC20(firstTokenOut).balanceOf(address(this));
-            _callbackMode = 1;
+            if (lastTokenOut != baseToken || firstTokenOut == baseToken) revert InvalidSteps();
         }
 
-        if (firstProto == PROTOCOL_UNI_V2) {
-            uint256 firstOut = _quoteV2Out(firstPool, firstZfo, amountIn);
-            (uint256 amount0Out, uint256 amount1Out) =
-                firstZfo ? (uint256(0), firstOut) : (firstOut, uint256(0));
-            IUniswapV2Pair(firstPool).swap(amount0Out, amount1Out, address(this), callbackData);
-        } else if (firstProto == PROTOCOL_UNI_V3) {
+        uint256 baseBalBefore = IERC20(baseToken).balanceOf(address(this));
+        _flashBaseToken = baseToken;
+        _flashMinProfit = minProfit;
+        _activeBaseBalBefore = baseBalBefore;
+
+        if (firstProto == PROTOCOL_UNI_V4) {
+            address mgr = v4PoolManager;
+            if (mgr == address(0)) revert InvalidSteps();
+            bytes memory v4CbData =
+                abi.encodePacked(baseToken, firstTokenOut, amountIn, minProfit, packedSteps);
+            _flashDataHash = keccak256(v4CbData);
+            _flashNextTokenIn = firstTokenOut;
+            _flashAmountOwed = amountIn;
+            _activeV4Manager = mgr;
+            _inV4Unlock = true;
+            _callbackMode = 3;
+
+            IPoolManager(mgr).unlock(v4CbData);
+
+            _inV4Unlock = false;
+            _activeV4Manager = address(0);
+        } else if (isV3Nested) {
+            // 纯 V3/CL 逆序嵌套模式：外层池 exactInput 直接吐 baseToken 到本合约，
+            // 内层池通过 exactOutput + recipient=msg.sender 直接向其外层池交付中间币，省去全部中间 ERC20 中转
+            bytes calldata nestedRemaining = packedSteps[PACKED_STEP_SIZE:];
+            _flashDataHash = keccak256(nestedRemaining);
+            _flashAmountOwed = 0; // 0 表示尚未记录最外层真实收到的 baseToken
+            _activeFlashPool = firstPool;
+            _callbackMode = 5;
+
             uint160 sqrtPriceLimit =
                 firstZfo ? MIN_SQRT_RATIO_PLUS_ONE : MAX_SQRT_RATIO_MINUS_ONE;
             IUniswapV3Pool(firstPool).swap(
-                directToSecond ? secondPool : address(this),
-                firstZfo,
-                int256(amountIn),
-                sqrtPriceLimit,
-                callbackData
+                address(this), firstZfo, int256(amountIn), sqrtPriceLimit, nestedRemaining
             );
-        } else if (firstProto == PROTOCOL_AERO_V2) {
-            uint256 firstOut = IAerodromeV2Pool(firstPool).getAmountOut(amountIn, baseToken);
-            (uint256 amount0Out, uint256 amount1Out) =
-                firstZfo ? (uint256(0), firstOut) : (firstOut, uint256(0));
-            IAerodromeV2Pool(firstPool).swap(amount0Out, amount1Out, address(this), callbackData);
         } else {
-            revert InvalidSteps();
+            // 若第 0 跳为 V3/CL 且第 1 跳为 V2/AeroV2：直接由 V3 池把产出转入第 1 跳池子，省去一整次中转 ERC20 transfer（省 ~25k-35k gas）
+            bool directToSecond = (firstProto == PROTOCOL_UNI_V3)
+                && (secondProto == PROTOCOL_UNI_V2 || secondProto == PROTOCOL_AERO_V2);
+
+            // 紧凑回调负载：[baseToken(20B) | firstTokenOut(20B) | amountIn(32B) | minProfit(32B) | remainingSteps]
+            bytes memory callbackData = abi.encodePacked(
+                baseToken, firstTokenOut, amountIn, minProfit, packedSteps[PACKED_STEP_SIZE:]
+            );
+
+            _flashDataHash = keccak256(callbackData);
+            _flashNextTokenIn = firstTokenOut;
+            _flashAmountOwed = amountIn;
+            _activeFlashPool = firstPool;
+            if (directToSecond) {
+                _activeFlashOutBefore = 0;
+                _callbackMode = 2;
+            } else {
+                _activeFlashOutBefore = IERC20(firstTokenOut).balanceOf(address(this));
+                _callbackMode = 1;
+            }
+
+            if (firstProto == PROTOCOL_UNI_V2) {
+                uint256 firstOut = _quoteV2Out(firstPool, firstZfo, amountIn);
+                (uint256 amount0Out, uint256 amount1Out) =
+                    firstZfo ? (uint256(0), firstOut) : (firstOut, uint256(0));
+                IUniswapV2Pair(firstPool).swap(amount0Out, amount1Out, address(this), callbackData);
+            } else if (firstProto == PROTOCOL_UNI_V3) {
+                uint160 sqrtPriceLimit =
+                    firstZfo ? MIN_SQRT_RATIO_PLUS_ONE : MAX_SQRT_RATIO_MINUS_ONE;
+                IUniswapV3Pool(firstPool).swap(
+                    directToSecond ? secondPool : address(this),
+                    firstZfo,
+                    int256(amountIn),
+                    sqrtPriceLimit,
+                    callbackData
+                );
+            } else if (firstProto == PROTOCOL_AERO_V2) {
+                uint256 firstOut = IAerodromeV2Pool(firstPool).getAmountOut(amountIn, baseToken);
+                (uint256 amount0Out, uint256 amount1Out) =
+                    firstZfo ? (uint256(0), firstOut) : (firstOut, uint256(0));
+                IAerodromeV2Pool(firstPool).swap(
+                    amount0Out, amount1Out, address(this), callbackData
+                );
+            } else {
+                revert InvalidSteps();
+            }
         }
+
+        uint256 emittedAmountIn = isV3Nested ? _flashAmountOwed : amountIn;
 
         _activeFlashPool = address(0);
         _activeFlashOutBefore = 0;
@@ -366,19 +541,8 @@ contract ArbExecutor {
         _flashAmountOwed = 0;
         _flashMinProfit = 0;
 
-        uint256 baseBalAfter = IERC20(baseToken).balanceOf(address(this));
-        if (baseBalAfter <= baseBalBefore) {
-            revert InsufficientProfit(0, minProfit);
-        }
-        unchecked {
-            profit = baseBalAfter - baseBalBefore;
-        }
-        if (profit < minProfit) {
-            revert InsufficientProfit(profit, minProfit);
-        }
-
-        _maybeSweepProfit(baseToken, profit);
-        emit ArbitrageExecuted(baseToken, amountIn, profit);
+        profit = _finalizeProfitAndSweep(baseToken, baseBalBefore, minProfit);
+        emit ArbitrageExecuted(baseToken, emittedAmountIn, profit);
     }
 
     // =========================================================================
@@ -494,18 +658,7 @@ contract ArbExecutor {
         _flashAmountOwed = 0;
         _flashMinProfit = 0;
 
-        uint256 baseBalAfter = IERC20(baseToken).balanceOf(address(this));
-        if (baseBalAfter <= baseBalBefore) {
-            revert InsufficientProfit(0, minProfit);
-        }
-        unchecked {
-            profit = baseBalAfter - baseBalBefore;
-        }
-        if (profit < minProfit) {
-            revert InsufficientProfit(profit, minProfit);
-        }
-
-        _maybeSweepProfit(baseToken, profit);
+        profit = _finalizeProfitAndSweep(baseToken, baseBalBefore, minProfit);
         emit ArbitrageExecuted(baseToken, amountIn, profit);
     }
 
@@ -541,18 +694,7 @@ contract ArbExecutor {
         _activeBaseBalBefore = 0;
         _callbackMode = 0;
 
-        uint256 balanceAfter = IERC20(profitToken).balanceOf(address(this));
-        if (balanceAfter <= balanceBefore) {
-            revert InsufficientProfit(0, minProfit);
-        }
-        unchecked {
-            profit = balanceAfter - balanceBefore;
-        }
-        if (profit < minProfit) {
-            revert InsufficientProfit(profit, minProfit);
-        }
-
-        _maybeSweepProfit(profitToken, profit);
+        profit = _finalizeProfitAndSweep(profitToken, balanceBefore, minProfit);
         emit IntentFilled(profitToken, profit);
     }
 
@@ -577,18 +719,7 @@ contract ArbExecutor {
         IReactor(reactor).executeWithCallback(signedOrder, abi.encode(steps, minProfit));
         _activeReactor = address(0);
 
-        uint256 balanceAfter = IERC20(profitToken).balanceOf(address(this));
-        if (balanceAfter <= balanceBefore) {
-            revert InsufficientProfit(0, minProfit);
-        }
-        unchecked {
-            profit = balanceAfter - balanceBefore;
-        }
-        if (profit < minProfit) {
-            revert InsufficientProfit(profit, minProfit);
-        }
-
-        _maybeSweepProfit(profitToken, profit);
+        profit = _finalizeProfitAndSweep(profitToken, balanceBefore, minProfit);
         emit IntentFilled(profitToken, profit);
     }
 
@@ -778,9 +909,69 @@ contract ArbExecutor {
         if (msg.sender != _activeFlashPool) revert InvalidCallback();
         // H-1 修复：仅接受与本合约发起 Flash Swap 时完全一致的 callbackData，参数一律来自瞬态存储
         if (keccak256(data) != _flashDataHash) revert InvalidCallback();
-        uint256 borrowedAmount = amount0Delta < 0 ? uint256(-amount0Delta) : uint256(-amount1Delta);
 
         uint8 mode = _callbackMode;
+        if (mode == 5) {
+            // 纯 V3/CL 逆序嵌套模式：amountOwed 为当前池要求偿付的输入代币数量
+            uint256 amountOwed = amount0Delta > 0
+                ? uint256(amount0Delta)
+                : (amount1Delta > 0 ? uint256(amount1Delta) : 0);
+            if (amountOwed == 0 || amountOwed > uint256(type(int256).max)) {
+                revert InvalidCallback();
+            }
+
+            // 最外层（末跳）回调：按真实余额增量锁定收到的 baseToken，防止恶意池伪造负 delta 盗币
+            if (_flashAmountOwed == 0) {
+                uint256 reportedOut = amount0Delta < 0
+                    ? uint256(-amount0Delta)
+                    : (amount1Delta < 0 ? uint256(-amount1Delta) : 0);
+                uint256 baseNow = IERC20(_flashBaseToken).balanceOf(address(this));
+                uint256 baseBefore = _activeBaseBalBefore;
+                if (reportedOut == 0 || baseNow <= baseBefore) revert InvalidCallback();
+                uint256 actualReceived;
+                unchecked {
+                    actualReceived = baseNow - baseBefore;
+                }
+                if (actualReceived > reportedOut) {
+                    actualReceived = reportedOut;
+                }
+                _flashAmountOwed = actualReceived;
+            }
+
+            uint256 remLen = data.length;
+            if (remLen == 0) {
+                // 最内层（第 0 跳）回调：校验利润并一次性归还 baseToken，彻底省去中间币的 ERC20 中转
+                uint256 baseReceived = _flashAmountOwed;
+                uint256 minP = _flashMinProfit;
+                if (baseReceived < amountOwed || baseReceived - amountOwed < minP) {
+                    uint256 actualProfit =
+                        baseReceived > amountOwed ? baseReceived - amountOwed : 0;
+                    revert InsufficientProfit(actualProfit, minP);
+                }
+                _activeFlashPool = address(0);
+                _flashAmountOwed = amountOwed; // 供外层事件记录真实的 baseToken 投入量
+                _safeTransfer(_flashBaseToken, msg.sender, amountOwed);
+                return;
+            }
+
+            if (remLen < PACKED_STEP_SIZE) revert InvalidSteps();
+            (address nextPool, uint8 nextProto, bool nextZfo,) = _decodePackedStep(data, 0);
+            if (nextProto != PROTOCOL_UNI_V3_NESTED) revert InvalidSteps();
+
+            bytes calldata nextData = data[PACKED_STEP_SIZE:];
+            _activeFlashPool = nextPool;
+            _flashDataHash = keccak256(nextData);
+            uint160 nextLimit = nextZfo ? MIN_SQRT_RATIO_PLUS_ONE : MAX_SQRT_RATIO_MINUS_ONE;
+
+            // exactOutput (-amountOwed) 且 recipient = msg.sender（直接打给外层池）
+            IUniswapV3Pool(nextPool).swap(
+                msg.sender, nextZfo, -int256(amountOwed), nextLimit, nextData
+            );
+            return;
+        }
+
+        uint256 borrowedAmount = amount0Delta < 0 ? uint256(-amount0Delta) : uint256(-amount1Delta);
+
         if (mode == 1 || mode == 2) {
             uint256 pStepIn;
             bool firstPrefunded = (mode == 2);
@@ -814,6 +1005,231 @@ contract ArbExecutor {
             revert InsufficientProfit(actualProfit, _flashMinProfit);
         }
         _safeTransfer(_flashBaseToken, msg.sender, _flashAmountOwed);
+    }
+
+    // =========================================================================
+    // Uniswap V4 Singleton PoolManager 回调与 Flash Accounting 兑换引擎
+    // =========================================================================
+
+    /// @notice Uniswap V4 `IUnlockCallback` 标准回调（严格受 `_activeV4Manager` 与回调数据指纹双重锁定）
+    function unlockCallback(bytes calldata data) external returns (bytes memory) {
+        address mgr = _activeV4Manager;
+        if (mgr == address(0) || msg.sender != mgr) revert InvalidCallback();
+
+        uint8 mode = _callbackMode;
+        if (mode == 3) {
+            if (keccak256(data) != _flashDataHash) revert InvalidCallback();
+            _handleV4FlashArbCallback(mgr, data);
+            return "";
+        }
+        if (mode == 4) {
+            (
+                address poolMeta,
+                bool zeroForOne,
+                address tokenIn,
+                address tokenOut,
+                uint256 amountIn,
+                address recipient
+            ) = abi.decode(data, (address, bool, address, address, uint256, address));
+            uint256 outAmt = _swapV4InsideUnlock(
+                mgr, poolMeta, zeroForOne, tokenIn, tokenOut, amountIn, recipient
+            );
+            return abi.encode(outAmt);
+        }
+        revert InvalidCallback();
+    }
+
+    function _handleV4FlashArbCallback(address mgr, bytes calldata data) internal {
+        (address firstMeta,, bool firstZfo,) = _decodePackedStep(data, PACKED_CB_HEADER);
+        (address secondPool, uint8 secondProto,,) =
+            _decodePackedStep(data, PACKED_CB_HEADER + PACKED_STEP_SIZE);
+
+        address baseToken = _flashBaseToken;
+        address firstTokenOut = _flashNextTokenIn;
+        uint256 amountIn = _flashAmountOwed;
+        uint256 minProfit = _flashMinProfit;
+
+        (uint256 amountOwed, uint256 amountOut, address owedCurrency, address outCurrency) =
+            _v4RawSwap(mgr, firstMeta, firstZfo, baseToken, firstTokenOut, amountIn);
+        if (amountOwed == 0 || amountOut == 0) revert InvalidCallback();
+
+        // 若输出为 ERC20 且第 1 跳为 V2/AeroV2：直接 `take` 进第 1 跳池子省掉一次中转 transfer
+        bool directToSecond = (outCurrency != address(0))
+            && (secondProto == PROTOCOL_UNI_V2 || secondProto == PROTOCOL_AERO_V2);
+        if (directToSecond) {
+            IPoolManager(mgr).take(outCurrency, secondPool, amountOut);
+        } else if (outCurrency == address(0)) {
+            IPoolManager(mgr).take(address(0), address(this), amountOut);
+            IWETH(firstTokenOut).deposit{value: amountOut}();
+        } else {
+            IPoolManager(mgr).take(outCurrency, address(this), amountOut);
+        }
+
+        uint256 finalAmount = _executeSwapStepsPackedWithToken(
+            data[PACKED_CB_HEADER + PACKED_STEP_SIZE:],
+            firstTokenOut,
+            amountOut,
+            directToSecond,
+            true
+        );
+
+        if (finalAmount < amountOwed + minProfit) {
+            uint256 actualProfit = finalAmount > amountOwed ? finalAmount - amountOwed : 0;
+            revert InsufficientProfit(actualProfit, minProfit);
+        }
+
+        _settleV4(mgr, owedCurrency, baseToken, amountOwed);
+    }
+
+    function _executeV4SingleStep(
+        address poolMeta,
+        bool zeroForOne,
+        address tokenIn,
+        address tokenOut,
+        uint256 currentAmount,
+        address recipient
+    ) internal returns (uint256) {
+        address mgr = v4PoolManager;
+        if (mgr == address(0)) revert InvalidSteps();
+
+        // 若当前已处于 PoolManager.unlock 上下文内（如 V4 -> V4 多跳），直接执行 swap/settle/take 避免嵌套 unlock 报错
+        if (_inV4Unlock) {
+            return _swapV4InsideUnlock(
+                mgr, poolMeta, zeroForOne, tokenIn, tokenOut, currentAmount, recipient
+            );
+        }
+
+        address prevMgr = _activeV4Manager;
+        uint8 prevMode = _callbackMode;
+        _activeV4Manager = mgr;
+        _inV4Unlock = true;
+        _callbackMode = 4;
+
+        bytes memory ret = IPoolManager(mgr).unlock(
+            abi.encode(poolMeta, zeroForOne, tokenIn, tokenOut, currentAmount, recipient)
+        );
+
+        _inV4Unlock = false;
+        _activeV4Manager = prevMgr;
+        _callbackMode = prevMode;
+
+        return abi.decode(ret, (uint256));
+    }
+
+    function _swapV4InsideUnlock(
+        address mgr,
+        address poolMeta,
+        bool zeroForOne,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        address recipient
+    ) internal returns (uint256 amountOut) {
+        uint256 amountOwed;
+        address owedCurrency;
+        address outCurrency;
+        (amountOwed, amountOut, owedCurrency, outCurrency) =
+            _v4RawSwap(mgr, poolMeta, zeroForOne, tokenIn, tokenOut, amountIn);
+        if (amountOwed == 0 || amountOut == 0) return 0;
+
+        _settleV4(mgr, owedCurrency, tokenIn, amountOwed);
+
+        if (outCurrency == address(0)) {
+            IPoolManager(mgr).take(address(0), address(this), amountOut);
+            IWETH(tokenOut).deposit{value: amountOut}();
+            if (recipient != address(this)) {
+                _safeTransfer(tokenOut, recipient, amountOut);
+            }
+        } else {
+            IPoolManager(mgr).take(outCurrency, recipient, amountOut);
+        }
+    }
+
+    function _v4RawSwap(
+        address mgr,
+        address poolMeta,
+        bool zeroForOne,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn
+    )
+        internal
+        returns (uint256 amountOwed, uint256 amountOut, address owedCurrency, address outCurrency)
+    {
+        (uint24 fee, int24 tickSpacing, bool isNative0) = _unpackV4Meta(poolMeta);
+        address currency0 = zeroForOne
+            ? (isNative0 ? address(0) : tokenIn)
+            : (isNative0 ? address(0) : tokenOut);
+        address currency1 = zeroForOne ? tokenOut : tokenIn;
+
+        int256 delta = IPoolManager(mgr).swap(
+            V4PoolKey({
+                currency0: currency0,
+                currency1: currency1,
+                fee: fee,
+                tickSpacing: tickSpacing,
+                hooks: address(0)
+            }),
+            V4SwapParams({
+                zeroForOne: zeroForOne,
+                amountSpecified: -int256(amountIn),
+                sqrtPriceLimitX96: zeroForOne ? MIN_SQRT_RATIO_PLUS_ONE : MAX_SQRT_RATIO_MINUS_ONE
+            }),
+            ""
+        );
+
+        int128 a0;
+        int128 a1;
+        assembly ("memory-safe") {
+            a0 := sar(128, delta)
+            a1 := signextend(15, delta)
+        }
+
+        if (zeroForOne) {
+            if (a0 < 0 && a1 > 0) {
+                amountOwed = uint256(-int256(a0));
+                amountOut = uint256(int256(a1));
+                owedCurrency = currency0;
+                outCurrency = currency1;
+            }
+        } else {
+            if (a1 < 0 && a0 > 0) {
+                amountOwed = uint256(-int256(a1));
+                amountOut = uint256(int256(a0));
+                owedCurrency = currency1;
+                outCurrency = currency0;
+            }
+        }
+    }
+
+    function _settleV4(
+        address mgr,
+        address currency,
+        address wrappedToken,
+        uint256 amount
+    ) internal {
+        if (currency == address(0)) {
+            IWETH(wrappedToken).withdraw(amount);
+            IPoolManager(mgr).settle{value: amount}();
+        } else {
+            IPoolManager(mgr).sync(currency);
+            _safeTransfer(currency, mgr, amount);
+            IPoolManager(mgr).settle();
+        }
+    }
+
+    /// @dev 从 20 字节 `pool` 槽位解包无 Hook Uniswap V4 元数据：
+    ///      `[fee(3B, big-endian uint24) | tickSpacing(3B, big-endian int24) | flags(1B: bit0=isNative0) | reserved(13B)]`
+    function _unpackV4Meta(address packedMeta)
+        internal
+        pure
+        returns (uint24 fee, int24 tickSpacing, bool isNative0)
+    {
+        uint160 raw = uint160(packedMeta);
+        fee = uint24(raw >> 136);
+        uint24 tsRaw = uint24(raw >> 112);
+        tickSpacing = int24(tsRaw);
+        isNative0 = ((raw >> 104) & 1) == 1;
     }
 
     /// @dev 校验第 0 跳 Flash Swap 实际到账数量，绝不动用合约内既有沉淀资金
@@ -868,45 +1284,17 @@ contract ArbExecutor {
                         : IERC20(tokenOut).balanceOf(address(this))
                 );
 
-            uint256 directOut = 0;
-            if (protocol == PROTOCOL_UNI_V2) {
-                uint256 amountOut = _quoteV2Out(pool, zeroForOne, currentAmount);
-                if (!prevSentDirect) {
-                    _safeTransfer(tokenIn, pool, currentAmount);
-                }
-                (uint256 amount0Out, uint256 amount1Out) =
-                    zeroForOne ? (uint256(0), amountOut) : (amountOut, uint256(0));
-                IUniswapV2Pair(pool).swap(amount0Out, amount1Out, recipient, "");
-                directOut = amountOut;
-            } else if (protocol == PROTOCOL_UNI_V3) {
-                uint160 sqrtPriceLimit =
-                    zeroForOne ? MIN_SQRT_RATIO_PLUS_ONE : MAX_SQRT_RATIO_MINUS_ONE;
-                _activeNestedV3Pool = pool;
-                _activeNestedTokenIn = tokenIn;
-                _activeNestedMaxPay = currentAmount;
-                (int256 a0, int256 a1) = IUniswapV3Pool(pool).swap(
-                    recipient, zeroForOne, int256(currentAmount), sqrtPriceLimit, ""
-                );
-                _activeNestedV3Pool = address(0);
-                _activeNestedTokenIn = address(0);
-                _activeNestedMaxPay = 0;
-                if (sendDirectToNext) {
-                    int256 outDelta = zeroForOne ? a1 : a0;
-                    if (outDelta >= 0) return 0;
-                    directOut = uint256(-outDelta);
-                }
-            } else if (protocol == PROTOCOL_AERO_V2) {
-                uint256 amountOut = IAerodromeV2Pool(pool).getAmountOut(currentAmount, tokenIn);
-                if (!prevSentDirect) {
-                    _safeTransfer(tokenIn, pool, currentAmount);
-                }
-                (uint256 amount0Out, uint256 amount1Out) =
-                    zeroForOne ? (uint256(0), amountOut) : (amountOut, uint256(0));
-                IAerodromeV2Pool(pool).swap(amount0Out, amount1Out, recipient, "");
-                directOut = amountOut;
-            } else {
-                revert InvalidSteps();
-            }
+            uint256 directOut = _executeSingleHop(
+                pool,
+                protocol,
+                zeroForOne,
+                tokenIn,
+                tokenOut,
+                currentAmount,
+                recipient,
+                prevSentDirect,
+                sendDirectToNext
+            );
 
             if (sendDirectToNext) {
                 if (directOut == 0) return 0;
@@ -936,34 +1324,17 @@ contract ArbExecutor {
             SwapStep memory step = steps[i];
             uint256 outBefore = IERC20(step.tokenOut).balanceOf(address(this));
 
-            if (step.protocol == PROTOCOL_UNI_V2) {
-                uint256 amountOut = _quoteV2Out(step.pool, step.zeroForOne, currentAmount);
-                _safeTransfer(step.tokenIn, step.pool, currentAmount);
-                (uint256 amount0Out, uint256 amount1Out) =
-                    step.zeroForOne ? (uint256(0), amountOut) : (amountOut, uint256(0));
-                IUniswapV2Pair(step.pool).swap(amount0Out, amount1Out, address(this), "");
-            } else if (step.protocol == PROTOCOL_UNI_V3) {
-                uint160 sqrtPriceLimit =
-                    step.zeroForOne ? MIN_SQRT_RATIO_PLUS_ONE : MAX_SQRT_RATIO_MINUS_ONE;
-                _activeNestedV3Pool = step.pool;
-                _activeNestedTokenIn = step.tokenIn;
-                _activeNestedMaxPay = currentAmount;
-                IUniswapV3Pool(step.pool).swap(
-                    address(this), step.zeroForOne, int256(currentAmount), sqrtPriceLimit, ""
-                );
-                _activeNestedV3Pool = address(0);
-                _activeNestedTokenIn = address(0);
-                _activeNestedMaxPay = 0;
-            } else if (step.protocol == PROTOCOL_AERO_V2) {
-                uint256 amountOut =
-                    IAerodromeV2Pool(step.pool).getAmountOut(currentAmount, step.tokenIn);
-                _safeTransfer(step.tokenIn, step.pool, currentAmount);
-                (uint256 amount0Out, uint256 amount1Out) =
-                    step.zeroForOne ? (uint256(0), amountOut) : (amountOut, uint256(0));
-                IAerodromeV2Pool(step.pool).swap(amount0Out, amount1Out, address(this), "");
-            } else {
-                revert InvalidSteps();
-            }
+            _executeSingleHop(
+                step.pool,
+                step.protocol,
+                step.zeroForOne,
+                step.tokenIn,
+                step.tokenOut,
+                currentAmount,
+                address(this),
+                false,
+                false
+            );
 
             uint256 outAfter = IERC20(step.tokenOut).balanceOf(address(this));
             if (outAfter <= outBefore) return 0;
@@ -973,6 +1344,80 @@ contract ArbExecutor {
             }
         }
         return currentAmount;
+    }
+
+    function _executeSingleHop(
+        address pool,
+        uint8 protocol,
+        bool zeroForOne,
+        address tokenIn,
+        address tokenOut,
+        uint256 currentAmount,
+        address recipient,
+        bool prevSentDirect,
+        bool needDirectOut
+    ) internal returns (uint256 directOut) {
+        if (protocol == PROTOCOL_UNI_V2) {
+            uint256 amountOut = _quoteV2Out(pool, zeroForOne, currentAmount);
+            if (!prevSentDirect) {
+                _safeTransfer(tokenIn, pool, currentAmount);
+            }
+            (uint256 amount0Out, uint256 amount1Out) =
+                zeroForOne ? (uint256(0), amountOut) : (amountOut, uint256(0));
+            IUniswapV2Pair(pool).swap(amount0Out, amount1Out, recipient, "");
+            directOut = amountOut;
+        } else if (protocol == PROTOCOL_UNI_V3) {
+            uint160 sqrtPriceLimit =
+                zeroForOne ? MIN_SQRT_RATIO_PLUS_ONE : MAX_SQRT_RATIO_MINUS_ONE;
+            _activeNestedV3Pool = pool;
+            _activeNestedTokenIn = tokenIn;
+            _activeNestedMaxPay = currentAmount;
+            (int256 a0, int256 a1) = IUniswapV3Pool(pool).swap(
+                recipient, zeroForOne, int256(currentAmount), sqrtPriceLimit, ""
+            );
+            _activeNestedV3Pool = address(0);
+            _activeNestedTokenIn = address(0);
+            _activeNestedMaxPay = 0;
+            if (needDirectOut) {
+                int256 outDelta = zeroForOne ? a1 : a0;
+                if (outDelta < 0) {
+                    directOut = uint256(-outDelta);
+                }
+            }
+        } else if (protocol == PROTOCOL_AERO_V2) {
+            uint256 amountOut = IAerodromeV2Pool(pool).getAmountOut(currentAmount, tokenIn);
+            if (!prevSentDirect) {
+                _safeTransfer(tokenIn, pool, currentAmount);
+            }
+            (uint256 amount0Out, uint256 amount1Out) =
+                zeroForOne ? (uint256(0), amountOut) : (amountOut, uint256(0));
+            IAerodromeV2Pool(pool).swap(amount0Out, amount1Out, recipient, "");
+            directOut = amountOut;
+        } else if (protocol == PROTOCOL_UNI_V4) {
+            directOut = _executeV4SingleStep(
+                pool, zeroForOne, tokenIn, tokenOut, currentAmount, recipient
+            );
+        } else {
+            revert InvalidSteps();
+        }
+    }
+
+    function _finalizeProfitAndSweep(
+        address token,
+        uint256 balBefore,
+        uint256 minProfit
+    ) internal returns (uint256 profit) {
+        uint256 balAfter = IERC20(token).balanceOf(address(this));
+        if (balAfter <= balBefore) {
+            revert InsufficientProfit(0, minProfit);
+        }
+        unchecked {
+            profit = balAfter - balBefore;
+        }
+        if (profit < minProfit) {
+            revert InsufficientProfit(profit, minProfit);
+        }
+        _maybeSweepProfit(token, profit);
     }
 
     function _maybeSweepProfit(address token, uint256 profit) internal {
@@ -1194,6 +1639,13 @@ contract ArbExecutor {
         if (reactor == address(0)) revert InvalidSteps();
         allowedReactors[reactor] = allowed;
         emit ReactorAllowedUpdated(reactor, allowed);
+    }
+
+    /// @notice 仅 Owner 可更新 Uniswap V4 Singleton PoolManager 地址（默认 Base 官方地址）
+    function setV4PoolManager(address newManager) external onlyOwner {
+        if (newManager == address(0)) revert InvalidSteps();
+        emit V4PoolManagerUpdated(v4PoolManager, newManager);
+        v4PoolManager = newManager;
     }
 
     /// @notice 仅 Owner 可设置利润自动归集地址（设为冷钱包后每笔利润直接出账，合约零沉淀余额；设 address(0) 恢复留存合约）

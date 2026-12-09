@@ -1,0 +1,724 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ArbExecutor · Owner 管理面板</title>
+<script src="https://cdn.jsdelivr.net/npm/ethers@6.13.4/dist/ethers.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel2: #1c232c; --border: #2b333d;
+    --text: #e6edf3; --muted: #8b98a5; --accent: #4c8dff; --green: #3fb950;
+    --red: #f85149; --amber: #d29922;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 14px; line-height: 1.6;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 24px 20px 80px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 0 0 14px; color: var(--text); }
+  .sub { color: var(--muted); font-size: 12px; margin-bottom: 20px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 18px; margin-bottom: 16px;
+  }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .col { display: flex; flex-direction: column; gap: 8px; }
+  label { color: var(--muted); font-size: 12px; }
+  input, textarea {
+    width: 100%; background: var(--panel2); border: 1px solid var(--border); border-radius: 6px;
+    color: var(--text); padding: 8px 10px; font-size: 13px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  input:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  textarea { resize: vertical; min-height: 74px; }
+  button {
+    background: var(--accent); color: #fff; border: none; border-radius: 6px;
+    padding: 8px 16px; font-size: 13px; cursor: pointer; white-space: nowrap;
+  }
+  button:hover:not(:disabled) { filter: brightness(1.12); }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  button.ghost { background: var(--panel2); border: 1px solid var(--border); color: var(--text); }
+  button.danger { background: var(--red); }
+  button.warn { background: var(--amber); color: #1a1a1a; }
+  .kv { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; border-bottom: 1px solid #21262d; }
+  .kv:last-child { border-bottom: none; }
+  .kv .k { color: var(--muted); flex-shrink: 0; }
+  .kv .v { font-family: ui-monospace, Menlo, monospace; font-size: 12px; text-align: right; word-break: break-all; }
+  .badge {
+    display: inline-block; padding: 1px 9px; border-radius: 20px; font-size: 11px; font-weight: 600;
+  }
+  .badge.owner { background: rgba(63,185,80,.15); color: var(--green); }
+  .badge.readonly { background: rgba(209,153,34,.15); color: var(--amber); }
+  .badge.pending { background: rgba(76,141,255,.15); color: var(--accent); }
+  .notice {
+    background: rgba(209,153,34,.08); border: 1px solid rgba(209,153,34,.3);
+    border-radius: 8px; padding: 10px 14px; color: var(--amber); font-size: 12px; margin-bottom: 16px;
+  }
+  .hint { color: var(--muted); font-size: 11px; margin-top: 6px; }
+  .tag-on { color: var(--green); } .tag-off { color: var(--muted); }
+  .addr-list { margin-top: 10px; display: flex; flex-direction: column; gap: 4px; }
+  .addr-item {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    background: var(--panel2); border-radius: 6px; padding: 5px 10px;
+    font-family: ui-monospace, Menlo, monospace; font-size: 12px;
+  }
+  #toasts { position: fixed; top: 16px; right: 16px; z-index: 99; display: flex; flex-direction: column; gap: 8px; max-width: 380px; }
+  .toast {
+    background: var(--panel2); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+    border-radius: 8px; padding: 10px 14px; font-size: 12px; word-break: break-all;
+    box-shadow: 0 4px 16px rgba(0,0,0,.4);
+  }
+  .toast.success { border-left-color: var(--green); }
+  .toast.error { border-left-color: var(--red); }
+  .mono { font-family: ui-monospace, Menlo, monospace; }
+  .danger-zone { border-color: rgba(248,81,73,.4); }
+  hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
+  .clickable { cursor: pointer; } .clickable:hover { color: var(--accent); }
+</style>
+</head>
+<body>
+<div id="toasts"></div>
+<div class="wrap">
+  <h1>ArbExecutor · Owner 管理面板</h1>
+  <div class="sub">仅限合约 owner 操作 · 私钥由你的钱包管理，本页面不接触、不上传任何数据</div>
+
+  <!-- 连接 -->
+  <div class="card">
+    <div class="row" style="justify-content: space-between;">
+      <div class="row">
+        <button id="btnConnect">连接钱包</button>
+        <span id="accountLabel" class="mono" style="color: var(--muted);">未连接</span>
+        <span id="roleBadge"></span>
+      </div>
+      <span id="networkLabel" class="mono" style="color: var(--muted);"></span>
+    </div>
+    <hr>
+    <div class="row">
+      <input id="contractInput" placeholder="ArbExecutor 合约地址 0x..." style="flex:1; min-width: 260px;">
+      <button id="btnLoad" class="ghost">加载合约</button>
+      <button id="btnRefresh" class="ghost">刷新状态</button>
+    </div>
+    <div class="hint">网络跟随钱包当前链（Base 主网 / Sepolia / 本地 Anvil 均可）。合约地址仅保存在本机浏览器。</div>
+  </div>
+
+  <div id="ownerNotice" class="notice" style="display:none;"></div>
+
+  <!-- 状态 -->
+  <div class="card">
+    <h2>合约状态</h2>
+    <div id="statusBox"><span style="color:var(--muted)">请先连接钱包并加载合约</span></div>
+  </div>
+
+  <div class="grid">
+    <!-- 操作者 -->
+    <div class="card">
+      <h2>操作者（Operator）</h2>
+      <div class="col">
+        <div>
+          <label>主操作者地址（setOperator，0 地址 = 停用）</label>
+          <input id="opNew" placeholder="0x...">
+        </div>
+        <div class="row"><button data-write id="btnSetOperator">设置主操作者</button></div>
+      </div>
+      <hr>
+      <div class="col">
+        <div>
+          <label>额外操作者（allowedOperators 白名单）</label>
+          <input id="extraOpAddr" placeholder="0x...">
+        </div>
+        <div class="row">
+          <button data-write id="btnAddOp">加入白名单</button>
+          <button data-write class="ghost" id="btnRemoveOp">移出白名单</button>
+        </div>
+        <div class="hint">合约无法枚举白名单，下面列表来自本机浏览器记录，用于回查链上状态。</div>
+        <div id="opList" class="addr-list"></div>
+      </div>
+    </div>
+
+    <!-- Reactor -->
+    <div class="card">
+      <h2>Reactor 白名单</h2>
+      <div class="col">
+        <div>
+          <label>Reactor 地址</label>
+          <input id="reactorAddr" placeholder="0x...">
+        </div>
+        <div class="row">
+          <button data-write id="btnAddReactor">允许</button>
+          <button data-write class="ghost" id="btnRemoveReactor">移除</button>
+        </div>
+        <div class="hint">仅允许官方 / 可信 Reactor。合约对 Reactor 为「按单精确授权」，成交后额度归零；被移除的 Reactor 将无法再触发吃单回调。</div>
+        <div id="reactorList" class="addr-list"></div>
+      </div>
+    </div>
+
+    <!-- 提币 -->
+    <div class="card">
+      <h2>提币（全额提取）</h2>
+      <div class="col">
+        <div>
+          <label>ERC20 代币地址</label>
+          <div class="row">
+            <input id="tokenAddr" placeholder="0x..." style="flex:1">
+            <button class="ghost" id="btnTokenInfo">查询</button>
+          </div>
+          <div id="tokenInfo" class="hint"></div>
+        </div>
+        <div>
+          <label>收款地址（默认当前账户）</label>
+          <input id="withdrawTo" placeholder="0x...">
+        </div>
+        <div class="row"><button data-write id="btnWithdrawToken">提取该代币全部余额</button></div>
+      </div>
+      <hr>
+      <div class="col">
+        <label>批量提取（每行一个代币地址）</label>
+        <textarea id="tokenList" placeholder="0xTokenA&#10;0xTokenB"></textarea>
+        <div class="row"><button data-write id="btnWithdrawTokens">批量提取</button></div>
+      </div>
+      <hr>
+      <div class="row" style="justify-content: space-between;">
+        <span>合约 ETH 余额：<span id="ethBalance" class="mono">-</span></span>
+        <button data-write id="btnWithdrawEth">提取全部 ETH</button>
+      </div>
+      <div class="hint">合约提币函数为「全部余额」语义，不支持指定数量；提交前请确认收款地址。</div>
+    </div>
+
+    <!-- 利润与 Gas -->
+    <div class="card">
+      <h2>利润归集 / Gas 自补充</h2>
+      <div class="col">
+        <div>
+          <label>利润接收地址 profitRecipient（0 地址 = 关闭逐笔归集，推荐配合手动提币）</label>
+          <input id="profitRecipientInput" placeholder="0x...">
+        </div>
+        <div class="row"><button data-write id="btnSetProfitRecipient">设置利润接收地址</button></div>
+      </div>
+      <hr>
+      <div class="col">
+        <label>Gas 自补充配置（金额单位 ETH，冷却单位秒）</label>
+        <input id="grWeth" placeholder="WETH 代币地址 0x...">
+        <div class="row">
+          <input id="grTarget" placeholder="目标余额 target，如 0.05" style="flex:1">
+          <input id="grTrigger" placeholder="触发线 trigger，如 0.01" style="flex:1">
+        </div>
+        <div class="row">
+          <input id="grMax" placeholder="单次上限 max，如 0.02" style="flex:1">
+          <input id="grCooldown" placeholder="冷却秒数，如 3600" style="flex:1">
+        </div>
+        <div class="row">
+          <button data-write id="btnSetGasRefill">保存 Gas 配置</button>
+          <button data-write class="ghost" id="btnRefillNow">立即补充 Operator Gas</button>
+        </div>
+        <div class="hint">全部参数一次性写入，请先将当前值填入再修改；trigger 必须 ≤ target。</div>
+      </div>
+    </div>
+
+    <!-- V4 -->
+    <div class="card">
+      <h2>Uniswap V4 PoolManager</h2>
+      <div class="col">
+        <input id="v4ManagerInput" placeholder="0x...">
+        <div class="row"><button data-write id="btnSetV4">设置 PoolManager</button></div>
+      </div>
+    </div>
+
+    <!-- 所有权 -->
+    <div class="card danger-zone">
+      <h2 style="color:var(--red)">所有权转移（危险）</h2>
+      <div class="col">
+        <div>
+          <label>新 owner 地址（建议冷钱包）</label>
+          <input id="newOwnerInput" placeholder="0x...">
+        </div>
+        <div class="row"><button data-write class="danger" id="btnTransferOwnership">发起转移（第一步）</button></div>
+        <div class="hint">两步转移：当前 owner 发起后，新 owner 需连接本页面点击「接受所有权」才生效。</div>
+      </div>
+      <hr>
+      <div class="row" style="justify-content: space-between;">
+        <span>待接受 owner：<span id="pendingOwnerLabel" class="mono">-</span></span>
+        <button id="btnAcceptOwnership" class="warn">接受所有权（第二步）</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  if (typeof ethers === 'undefined') {
+    document.body.innerHTML = '<div style="padding:40px;color:#f85149;font-family:sans-serif">' +
+      'ethers.js 加载失败：请检查网络能否访问 cdn.jsdelivr.net，或将该文件下载到本地后修改 script 引用。</div>';
+    return;
+  }
+
+  var ZERO = '0x0000000000000000000000000000000000000000';
+  var CHAIN_NAMES = { 8453: 'Base 主网', 84532: 'Base Sepolia', 31337: 'Anvil 本地', 1: 'Ethereum 主网' };
+
+  var ABI = [
+    'function owner() view returns (address)',
+    'function operator() view returns (address)',
+    'function pendingOwner() view returns (address)',
+    'function profitRecipient() view returns (address)',
+    'function v4PoolManager() view returns (address)',
+    'function allowedOperators(address) view returns (bool)',
+    'function allowedReactors(address) view returns (bool)',
+    'function gasRefillTarget() view returns (uint96)',
+    'function gasRefillTrigger() view returns (uint128)',
+    'function gasRefillMaxAmount() view returns (uint128)',
+    'function gasRefillCooldown() view returns (uint48)',
+    'function gasRefillWeth() view returns (address)',
+    'function lastGasRefillAt() view returns (uint48)',
+    'function BASE_WETH() view returns (address)',
+    'function BASE_PRIORITY_ORDER_REACTOR() view returns (address)',
+    'function setOperator(address newOperator)',
+    'function setAllowedOperator(address extraOperator, bool allowed)',
+    'function setAllowedReactor(address reactor, bool allowed)',
+    'function setProfitRecipient(address newRecipient)',
+    'function setGasRefillConfig(address wethToken, uint96 targetBalance, uint128 triggerBalance, uint128 maxRefillAmount, uint48 cooldownSeconds)',
+    'function setV4PoolManager(address newManager)',
+    'function refillOperatorGas()',
+    'function withdrawToken(address token, address to)',
+    'function withdrawTokens(address[] tokens, address to)',
+    'function withdrawETH(address to)',
+    'function transferOwnership(address newOwner)',
+    'function acceptOwnership()'
+  ];
+  var ERC20_ABI = [
+    'function symbol() view returns (string)',
+    'function decimals() view returns (uint8)',
+    'function balanceOf(address) view returns (uint256)'
+  ];
+
+  var state = {
+    provider: null, signer: null, account: null, chainId: null,
+    contract: null, contractAddress: null,
+    owner: null, pendingOwner: null, isOwner: false, isPendingOwner: false,
+    busy: false, ethBalance: 0n, weth: null
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  function toast(msg, type, ms) {
+    var el = document.createElement('div');
+    el.className = 'toast ' + (type || '');
+    el.textContent = msg;
+    $('toasts').appendChild(el);
+    setTimeout(function () { el.remove(); }, ms || 6000);
+  }
+
+  function short(a) { return a ? a.slice(0, 6) + '…' + a.slice(-4) : '-'; }
+  function sameAddr(a, b) { return !!a && !!b && a.toLowerCase() === b.toLowerCase(); }
+  function isZero(a) { return !a || sameAddr(a, ZERO); }
+
+  function addr(v, label) {
+    try { return ethers.getAddress(v.trim()); }
+    catch (e) { throw new Error((label || '地址') + '格式不正确'); }
+  }
+
+  function errMsg(e) {
+    if (!e) return '未知错误';
+    if (e.code === 'ACTION_REJECTED' || e.code === 4001) return '你在钱包中拒绝了签名';
+    var r = e.revert || (e.info && e.info.error);
+    var parts = [];
+    if (r && r.name) parts.push('合约 revert: ' + r.name + (r.args && r.args.length ? '(' + r.args.join(', ') + ')' : ''));
+    if (e.reason) parts.push(e.reason);
+    if (!parts.length && e.shortMessage) parts.push(e.shortMessage);
+    if (!parts.length) parts.push(e.message || String(e));
+    return parts.join(' · ').slice(0, 400);
+  }
+
+  // ---------- localStorage：白名单已知地址（链上 mapping 不可枚举） ----------
+  function lsKey(kind) { return 'arb:' + state.chainId + ':' + state.contractAddress.toLowerCase() + ':' + kind; }
+  function getKnown(kind) {
+    try { return JSON.parse(localStorage.getItem(lsKey(kind)) || '[]'); } catch (e) { return []; }
+  }
+  function remember(kind, a) {
+    var list = getKnown(kind);
+    if (list.map(function (x) { return x.toLowerCase(); }).indexOf(a.toLowerCase()) === -1) {
+      list.push(a);
+      localStorage.setItem(lsKey(kind), JSON.stringify(list));
+    }
+  }
+
+  // ---------- 钱包发现：EIP-6963 优先，window.ethereum 兜底 ----------
+  // 多钱包 / 新版 MetaMask 环境下，window.ethereum 可能不存在，需要通过 6963 事件拿 provider
+  var eip6963Providers = [];
+  window.addEventListener('eip6963:announceProvider', function (ev) {
+    var p = ev.detail && ev.detail.provider;
+    if (p && eip6963Providers.indexOf(p) === -1) eip6963Providers.push(p);
+  });
+  window.dispatchEvent(new Event('eip6963:requestProvider'));
+
+  function pickEip1193() {
+    if (window.ethereum) return window.ethereum;
+    if (eip6963Providers.length) {
+      // 优先选 MetaMask，其次任意已发现钱包
+      var mm = eip6963Providers.find(function (p) { return p.isMetaMask; });
+      return mm || eip6963Providers[0];
+    }
+    return null;
+  }
+
+  function noWalletHint() {
+    toast('未检测到钱包。请确认：① MetaMask 与本页面在同一个浏览器；② 不是在 IDE 内置预览里打开。', 'error', 10000);
+  }
+
+  // ---------- 钱包 ----------
+  async function connect() {
+    var eip1193 = pickEip1193();
+    if (!eip1193) { noWalletHint(); return; }
+    try {
+      state.provider = new ethers.BrowserProvider(eip1193);
+      await state.provider.send('eth_requestAccounts', []);
+      state.signer = await state.provider.getSigner();
+      state.account = await state.signer.getAddress();
+      var net = await state.provider.getNetwork();
+      state.chainId = Number(net.chainId);
+      $('accountLabel').textContent = short(state.account);
+      $('accountLabel').title = state.account;
+      $('accountLabel').className = 'mono clickable';
+      $('accountLabel').onclick = function () { navigator.clipboard.writeText(state.account); toast('地址已复制'); };
+      $('networkLabel').textContent = (CHAIN_NAMES[state.chainId] || 'Chain ' + state.chainId) + ' · ' + state.chainId;
+      $('btnConnect').textContent = '已连接';
+      if (typeof eip1193.on === 'function') {
+        eip1193.on('accountsChanged', function () { location.reload(); });
+        eip1193.on('chainChanged', function () { location.reload(); });
+      }
+      if (!state.contractAddress) {
+        var saved = localStorage.getItem('arb:lastContract:' + state.chainId);
+        if (saved) $('contractInput').value = saved;
+      }
+      if ($('contractInput').value) await loadContract();
+      else updateRole();
+    } catch (e) { toast(errMsg(e), 'error'); }
+  }
+
+  // file:// 协议下 MetaMask 不会注入 window.ethereum（Chrome 扩展文件协议限制），必须走 HTTP
+  if (location.protocol === 'file:') {
+    var warnBar = document.createElement('div');
+    warnBar.style.cssText = 'position:sticky;top:0;z-index:100;background:#f85149;color:#fff;' +
+      'padding:14px 20px;font-size:14px;line-height:1.7;font-family:sans-serif;';
+    warnBar.innerHTML = '⚠️ 你正在用 <b>file://</b> 协议打开本页面，MetaMask 不会向 file:// 页面注入钱包。<br>' +
+      '请在项目目录运行 <code style="background:rgba(0,0,0,.3);padding:2px 6px;border-radius:4px">python3 -m http.server 8080</code>，' +
+      '然后访问 <b>http://localhost:8080/owner-panel.html</b>';
+    document.body.insertBefore(warnBar, document.body.firstChild);
+  }
+
+  window.addEventListener('load', function () {
+    // 给 EIP-6963 钱包一个 announce 的时间窗
+    setTimeout(function () {
+      if (!pickEip1193()) {
+        if (location.protocol === 'file:') {
+          toast('当前是 file:// 协议，MetaMask 不会注入。请改用 http://localhost:8080/owner-panel.html 访问。', 'error', 15000);
+        } else {
+          toast('未检测到注入钱包。请确认 MetaMask 与本页面在同一个浏览器，且已允许连接本站。', 'error', 10000);
+        }
+      }
+    }, 600);
+  });
+
+  // ---------- 合约加载与状态 ----------
+  async function loadContract() {
+    if (!state.provider) { toast('请先连接钱包', 'error'); return; }
+    try {
+      var a = addr($('contractInput').value, '合约地址');
+      var code = await state.provider.getCode(a);
+      if (code === '0x') { toast('该地址在当前链上没有合约代码，请检查地址和网络', 'error'); return; }
+      state.contractAddress = a;
+      state.contract = new ethers.Contract(a, ABI, state.signer);
+      localStorage.setItem('arb:lastContract:' + state.chainId, a);
+      $('contractInput').value = a;
+      await refresh();
+      toast('合约已加载', 'success');
+    } catch (e) { toast(errMsg(e), 'error'); }
+  }
+
+  function kv(k, v) {
+    return '<div class="kv"><span class="k">' + k + '</span><span class="v">' + v + '</span></div>';
+  }
+
+  async function refresh() {
+    if (!state.contract) return;
+    var c = state.contract;
+    try {
+      var r = await Promise.all([
+        c.owner(), c.operator(), c.pendingOwner(), c.profitRecipient(), c.v4PoolManager(),
+        c.gasRefillTarget(), c.gasRefillTrigger(), c.gasRefillMaxAmount(),
+        c.gasRefillCooldown(), c.gasRefillWeth(), c.lastGasRefillAt(), c.BASE_WETH()
+      ]);
+      state.owner = r[0]; state.pendingOwner = r[2]; state.weth = r[11];
+      state.isOwner = sameAddr(state.account, r[0]);
+      state.isPendingOwner = !isZero(r[2]) && sameAddr(state.account, r[2]);
+      state.ethBalance = await state.provider.getBalance(state.contractAddress);
+
+      var wethBal = 0n, wethSymbol = 'WETH';
+      try {
+        var w = new ethers.Contract(state.weth, ERC20_ABI, state.provider);
+        wethBal = await w.balanceOf(state.contractAddress);
+        wethSymbol = await w.symbol();
+      } catch (e) { /* 非标准 WETH 时忽略 */ }
+
+      var reactorText = '-';
+      try {
+        var br = await c.BASE_PRIORITY_ORDER_REACTOR();
+        var ok = await c.allowedReactors(br);
+        reactorText = short(br) + ' <span class="' + (ok ? 'tag-on' : 'tag-off') + '">' + (ok ? '已允许' : '未允许') + '</span>';
+      } catch (e) { /* 旧版合约无此常量 */ }
+
+      var lastRefill = Number(r[10]) > 0 ? new Date(Number(r[10]) * 1000).toLocaleString() : '从未';
+
+      $('statusBox').innerHTML =
+        kv('Owner', r[0]) +
+        kv('Operator', isZero(r[1]) ? '<span class="tag-off">未设置（已停用）</span>' : r[1]) +
+        kv('Pending Owner', isZero(r[2]) ? '无' : r[2]) +
+        kv('Profit Recipient', isZero(r[3]) ? '<span class="tag-off">关闭（利润留存合约）</span>' : r[3]) +
+        kv('V4 PoolManager', isZero(r[4]) ? '未设置' : short(r[4])) +
+        kv('内置 Reactor', reactorText) +
+        kv('合约 ETH 余额', ethers.formatEther(state.ethBalance) + ' ETH') +
+        kv('合约 ' + wethSymbol + ' 余额', ethers.formatEther(wethBal) + ' ' + wethSymbol) +
+        kv('Gas Refill WETH', short(r[9])) +
+        kv('Refill 目标 / 触发线', ethers.formatEther(r[5]) + ' / ' + ethers.formatEther(r[6]) + ' ETH') +
+        kv('单次上限 / 冷却', ethers.formatEther(r[7]) + ' ETH / ' + r[8].toString() + ' s') +
+        kv('上次 Refill', lastRefill);
+
+      $('ethBalance').textContent = ethers.formatEther(state.ethBalance) + ' ETH';
+      $('pendingOwnerLabel').textContent = isZero(r[2]) ? '无' : short(r[2]);
+      $('pendingOwnerLabel').title = r[2];
+      if (!$('withdrawTo').value) $('withdrawTo').value = state.account;
+      $('grWeth').placeholder = r[9];
+      $('grTarget').placeholder = ethers.formatEther(r[5]);
+      $('grTrigger').placeholder = ethers.formatEther(r[6]);
+      $('grMax').placeholder = ethers.formatEther(r[7]);
+      $('grCooldown').placeholder = r[8].toString();
+
+      await renderKnownLists();
+      updateRole();
+    } catch (e) {
+      toast('读取合约状态失败：' + errMsg(e), 'error');
+    }
+  }
+
+  function updateRole() {
+    var badge = $('roleBadge'), notice = $('ownerNotice');
+    if (!state.contract) { badge.innerHTML = ''; notice.style.display = 'none'; applyDisabled(); return; }
+    if (state.isOwner) {
+      badge.innerHTML = '<span class="badge owner">Owner</span>';
+      notice.style.display = 'none';
+    } else if (state.isPendingOwner) {
+      badge.innerHTML = '<span class="badge pending">Pending Owner</span>';
+      notice.style.display = 'block';
+      notice.textContent = '你是待接受的新 owner，请点击「接受所有权」完成转移；其它写操作仅当前 owner 可用。';
+    } else {
+      badge.innerHTML = '<span class="badge readonly">只读</span>';
+      notice.style.display = 'block';
+      notice.textContent = '当前账户不是合约 owner，所有写操作已禁用。请切换到 owner 账户（owner：' + (state.owner || '-') + '）。';
+    }
+    applyDisabled();
+  }
+
+  function applyDisabled() {
+    var disableWrite = state.busy || !state.isOwner;
+    document.querySelectorAll('button[data-write]').forEach(function (b) { b.disabled = disableWrite; });
+    $('btnAcceptOwnership').disabled = state.busy || !state.isPendingOwner;
+  }
+
+  // ---------- 交易 ----------
+  async function send(label, fn, after) {
+    if (!state.contract) { toast('请先加载合约', 'error'); return; }
+    if (!state.isOwner) { toast('当前账户不是 owner，无法执行写操作', 'error'); return; }
+    if (state.busy) return;
+    state.busy = true; applyDisabled();
+    try {
+      var tx = await fn();
+      toast(label + '：交易已提交 ' + short(tx.hash) + '，等待确认…');
+      var receipt = await tx.wait(1);
+      if (receipt.status !== 1) throw new Error('交易在链上执行失败（reverted）');
+      toast(label + '：成功，区块 ' + receipt.blockNumber, 'success');
+      if (after) await after(tx);
+      await refresh();
+    } catch (e) {
+      toast(label + '：' + errMsg(e), 'error', 10000);
+    } finally {
+      state.busy = false; applyDisabled();
+    }
+  }
+
+  // ---------- 白名单列表渲染 ----------
+  async function renderKnownLists() {
+    // 内置 Reactor 也纳入回查列表
+    try {
+      var br = await state.contract.BASE_PRIORITY_ORDER_REACTOR();
+      remember('reactors', br);
+    } catch (e) { /* ignore */ }
+    await Promise.all([
+      renderList('operators', 'opList', 'allowedOperators'),
+      renderList('reactors', 'reactorList', 'allowedReactors')
+    ]);
+  }
+
+  async function renderList(kind, elId, method) {
+    var box = $(elId);
+    var list = getKnown(kind);
+    if (!list.length) { box.innerHTML = ''; return; }
+    var html = '';
+    for (var i = 0; i < list.length; i++) {
+      var on = false;
+      try { on = await state.contract[method](list[i]); } catch (e) { /* ignore */ }
+      html += '<div class="addr-item"><span title="' + list[i] + '">' + short(list[i]) + '</span>' +
+        '<span class="' + (on ? 'tag-on' : 'tag-off') + '">' + (on ? '✓ 已允许' : '✗ 未允许') + '</span></div>';
+    }
+    box.innerHTML = html;
+  }
+
+  // ---------- 事件绑定 ----------
+  $('btnConnect').onclick = connect;
+  $('btnLoad').onclick = loadContract;
+  $('btnRefresh').onclick = function () { refresh(); };
+  applyDisabled();
+
+  $('btnSetOperator').onclick = function () {
+    send('设置主操作者', function () {
+      var a = addr($('opNew').value, '操作者地址');
+      return state.contract.setOperator(a);
+    });
+  };
+
+  $('btnAddOp').onclick = function () {
+    send('加入操作者白名单', function () {
+      var a = addr($('extraOpAddr').value, '操作者地址');
+      return state.contract.setAllowedOperator(a, true);
+    }, async function () { remember('operators', addr($('extraOpAddr').value)); });
+  };
+
+  $('btnRemoveOp').onclick = function () {
+    send('移出操作者白名单', function () {
+      var a = addr($('extraOpAddr').value, '操作者地址');
+      return state.contract.setAllowedOperator(a, false);
+    });
+  };
+
+  $('btnAddReactor').onclick = function () {
+    send('允许 Reactor', function () {
+      var a = addr($('reactorAddr').value, 'Reactor 地址');
+      return state.contract.setAllowedReactor(a, true);
+    }, async function () { remember('reactors', addr($('reactorAddr').value)); });
+  };
+
+  $('btnRemoveReactor').onclick = function () {
+    send('移除 Reactor', function () {
+      var a = addr($('reactorAddr').value, 'Reactor 地址');
+      return state.contract.setAllowedReactor(a, false);
+    });
+  };
+
+  $('btnTokenInfo').onclick = async function () {
+    if (!state.contract) { toast('请先加载合约', 'error'); return; }
+    try {
+      var t = addr($('tokenAddr').value, '代币地址');
+      var token = new ethers.Contract(t, ERC20_ABI, state.provider);
+      var rs = await Promise.all([
+        token.symbol(), token.decimals(), token.balanceOf(state.contractAddress)
+      ]);
+      $('tokenInfo').textContent = rs[0] + ' · decimals=' + rs[1] +
+        ' · 合约余额=' + ethers.formatUnits(rs[2], rs[1]) + ' ' + rs[0];
+    } catch (e) { $('tokenInfo').textContent = '查询失败：' + errMsg(e); }
+  };
+
+  $('btnWithdrawToken').onclick = function () {
+    try {
+      var t = addr($('tokenAddr').value, '代币地址');
+      var to = addr($('withdrawTo').value || state.account, '收款地址');
+      if (!confirm('确认将该代币在合约中的【全部余额】提取到\n' + to + ' ?')) return;
+      send('提取 ERC20', function () { return state.contract.withdrawToken(t, to); });
+    } catch (e) { toast(errMsg(e), 'error'); }
+  };
+
+  $('btnWithdrawTokens').onclick = function () {
+    try {
+      var lines = $('tokenList').value.split('\n').map(function (s) { return s.trim(); })
+        .filter(function (s) { return s.length > 0; });
+      if (!lines.length) { toast('请至少填写一个代币地址', 'error'); return; }
+      var tokens = lines.map(function (l) { return addr(l, '代币地址'); });
+      var to = addr($('withdrawTo').value || state.account, '收款地址');
+      if (!confirm('确认批量提取 ' + tokens.length + ' 种代币的全部余额到\n' + to + ' ?')) return;
+      send('批量提取', function () { return state.contract.withdrawTokens(tokens, to); });
+    } catch (e) { toast(errMsg(e), 'error'); }
+  };
+
+  $('btnWithdrawEth').onclick = function () {
+    try {
+      var to = addr($('withdrawTo').value || state.account, '收款地址');
+      if (!confirm('确认将合约全部 ETH（' + ethers.formatEther(state.ethBalance) + ' ETH）提取到\n' + to + ' ?')) return;
+      send('提取 ETH', function () { return state.contract.withdrawETH(to); });
+    } catch (e) { toast(errMsg(e), 'error'); }
+  };
+
+  $('btnSetProfitRecipient').onclick = function () {
+    send('设置利润接收地址', function () {
+      var a = addr($('profitRecipientInput').value, '利润接收地址');
+      return state.contract.setProfitRecipient(a);
+    });
+  };
+
+  $('btnSetGasRefill').onclick = function () {
+    send('保存 Gas 配置', function () {
+      var w = addr($('grWeth').value || $('grWeth').placeholder, 'WETH 地址');
+      var target = $('grTarget').value || $('grTarget').placeholder;
+      var trigger = $('grTrigger').value || $('grTrigger').placeholder;
+      var max = $('grMax').value || $('grMax').placeholder;
+      var cd = $('grCooldown').value || $('grCooldown').placeholder;
+      var t, tr, m;
+      try { t = ethers.parseEther(target); tr = ethers.parseEther(trigger); m = ethers.parseEther(max); }
+      catch (e) { throw new Error('金额格式不正确，请使用 ETH 单位，例如 0.05'); }
+      if (tr > t) throw new Error('触发线 trigger 不能大于目标 target');
+      var seconds = Number(cd);
+      if (!Number.isInteger(seconds) || seconds < 0 || seconds > 281474976710655) {
+        throw new Error('冷却秒数不合法');
+      }
+      return state.contract.setGasRefillConfig(w, t, tr, m, seconds);
+    });
+  };
+
+  $('btnRefillNow').onclick = function () {
+    send('补充 Operator Gas', function () { return state.contract.refillOperatorGas(); });
+  };
+
+  $('btnSetV4').onclick = function () {
+    send('设置 V4 PoolManager', function () {
+      var a = addr($('v4ManagerInput').value, 'PoolManager 地址');
+      return state.contract.setV4PoolManager(a);
+    });
+  };
+
+  $('btnTransferOwnership').onclick = function () {
+    try {
+      var a = addr($('newOwnerInput').value, '新 owner 地址');
+      if (isZero(a)) { toast('新 owner 不能是 0 地址', 'error'); return; }
+      if (!confirm('【危险】确认将合约所有权转移给\n' + a + '\n\n转移后需要该地址调用「接受所有权」才生效。\n请确认这是你的冷钱包地址！')) return;
+      send('发起所有权转移', function () { return state.contract.transferOwnership(a); });
+    } catch (e) { toast(errMsg(e), 'error'); }
+  };
+
+  $('btnAcceptOwnership').onclick = async function () {
+    if (!state.contract || !state.isPendingOwner || state.busy) return;
+    state.busy = true; applyDisabled();
+    try {
+      var tx = await state.contract.acceptOwnership();
+      toast('接受所有权：等待确认…');
+      var rc = await tx.wait(1);
+      if (rc.status !== 1) throw new Error('交易在链上执行失败');
+      toast('你已成为合约 owner', 'success');
+      await refresh();
+    } catch (e) { toast('接受所有权：' + errMsg(e), 'error', 10000); }
+    finally { state.busy = false; applyDisabled(); }
+  };
+})();
+</script>
+</body>
+</html>

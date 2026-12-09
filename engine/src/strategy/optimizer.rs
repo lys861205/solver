@@ -153,6 +153,8 @@ pub struct ArbOpportunity {
     pub hops: Vec<SwapHop>,
     /// 以 `base_token` 计价的最优输入量
     pub amount_in: U256,
+    /// 进入末跳池子的中间代币输入量（供纯 V3/CL 逆序嵌套模式作为最外层 exactInput 参数）
+    pub last_hop_amount_in: U256,
     /// 以 `base_token` 计价的预期输出量
     pub expected_out: U256,
     /// 以 `base_token` 计价的毛利润（传给链上合约 `minProfit` 校验）
@@ -223,22 +225,36 @@ fn try_closed_form_two_hop_v2(store: &PoolStore, cycle: &ArbCycle) -> Option<U25
     optimal_two_pool_v2_input(r1_in, r1_out, p1.fee_bps, r2_in, r2_out, p2.fee_bps)
 }
 
-/// 沿指定闭环依次模拟每一跳报价，返回最终回到起点代币的数量（自动跳过 Reorg 脏池）
-pub fn simulate_cycle(store: &PoolStore, cycle: &ArbCycle, amount_in: U256) -> Result<U256> {
+/// 沿指定闭环依次模拟每一跳报价，返回 `(最终回到起点代币数量, 进入末跳池子的中间代币数量)`（自动跳过 Reorg 脏池）
+pub fn simulate_cycle_with_last_in(
+    store: &PoolStore,
+    cycle: &ArbCycle,
+    amount_in: U256,
+) -> Result<(U256, U256)> {
     let mut current = amount_in;
-    for hop in &cycle.hops {
+    let mut last_hop_in = U256::ZERO;
+    let last_idx = cycle.hops.len().saturating_sub(1);
+    for (idx, hop) in cycle.hops.iter().enumerate() {
         if store.is_dirty(&hop.pool_address) {
-            return Ok(U256::ZERO);
+            return Ok((U256::ZERO, U256::ZERO));
         }
         let Some(pool) = store.get(&hop.pool_address) else {
-            return Ok(U256::ZERO);
+            return Ok((U256::ZERO, U256::ZERO));
         };
+        if idx == last_idx {
+            last_hop_in = current;
+        }
         current = pool.quote_out(hop.token_in, current)?;
         if current.is_zero() {
-            return Ok(U256::ZERO);
+            return Ok((U256::ZERO, U256::ZERO));
         }
     }
-    Ok(current)
+    Ok((current, last_hop_in))
+}
+
+/// 沿指定闭环依次模拟每一跳报价，返回最终回到起点代币的数量（自动跳过 Reorg 脏池）
+pub fn simulate_cycle(store: &PoolStore, cycle: &ArbCycle, amount_in: U256) -> Result<U256> {
+    simulate_cycle_with_last_in(store, cycle, amount_in).map(|(out, _)| out)
 }
 
 /// 计算指定输入量对应的毛利润（若亏损则返回 0）
@@ -404,7 +420,8 @@ pub fn optimize_cycle(
         grid_search_best(store, cycle, min_probe, max_probe)?
     };
 
-    let expected_out = simulate_cycle(store, cycle, best_x).ok()?;
+    let (expected_out, last_hop_amount_in) =
+        simulate_cycle_with_last_in(store, cycle, best_x).ok()?;
     if expected_out <= best_x {
         return None;
     }
@@ -429,6 +446,7 @@ pub fn optimize_cycle(
         base_token: cycle.base_token,
         hops,
         amount_in: best_x,
+        last_hop_amount_in,
         expected_out,
         gross_profit_token,
         gross_profit_wei,

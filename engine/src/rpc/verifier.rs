@@ -4,13 +4,14 @@ use alloy::providers::Provider;
 use anyhow::Result;
 
 use crate::config::base_addresses::{
-    AERODROME_CL_QUOTER_V2, PANCAKE_V3_QUOTER_V2, SUSHI_V3_QUOTER_V2, UNISWAP_V3_QUOTER_V2, WETH,
+    AERODROME_CL_QUOTER_V2, PANCAKE_V3_QUOTER_V2, SUSHI_V3_QUOTER_V2, UNISWAP_V3_QUOTER_V2,
+    UNISWAP_V4_QUOTER, WETH,
 };
-use crate::dex::{DexProtocol, Pool};
+use crate::dex::{DexPool, DexProtocol, Pool};
 use crate::intent::solver::estimate_value_in_weth;
 use crate::math::v2::{get_amount_out, UNI_V2_FEE_BPS};
 use crate::rpc::abi::{
-    IAerodromeCLQuoterV2, IAerodromeV2Pool, IUniswapV2Pair, IUniswapV3QuoterV2,
+    IAerodromeCLQuoterV2, IAerodromeV2Pool, IUniswapV2Pair, IUniswapV3QuoterV2, IUniswapV4Quoter,
 };
 use crate::rpc::store::PoolStore;
 use crate::strategy::graph::SwapHop;
@@ -166,6 +167,38 @@ pub async fn verify_hops_onchain_at_block_with_diffs<P: Provider>(
                     .call()
                     .await?;
                 (res.amountOut, res.initializedTicksCrossed)
+            }
+            DexProtocol::UniswapV4 => {
+                let v4_key = store
+                    .and_then(|s| s.get(&hop.pool_address))
+                    .and_then(|p| match p {
+                        DexPool::UniswapV3(v3) => v3.v4_key,
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("missing V4PoolKey in store for {:?}", hop.pool_address)
+                    })?;
+                let exact_in = u128::try_from(current_amount)
+                    .map_err(|_| anyhow::anyhow!("V4 quote amount exceeds uint128"))?;
+                let v4_quoter = IUniswapV4Quoter::new(UNISWAP_V4_QUOTER, provider);
+                let params = IUniswapV4Quoter::QuoteExactSingleParams {
+                    poolKey: IUniswapV4Quoter::PoolKey {
+                        currency0: v4_key.currency0,
+                        currency1: v4_key.currency1,
+                        fee: U24::from(v4_key.fee),
+                        tickSpacing: I24::try_from(v4_key.tick_spacing)?,
+                        hooks: v4_key.hooks,
+                    },
+                    zeroForOne: hop.zero_for_one,
+                    exactAmount: exact_in,
+                    hookData: Default::default(),
+                };
+                let res = v4_quoter
+                    .quoteExactInputSingle(params)
+                    .block(block_id)
+                    .call()
+                    .await?;
+                (res.amountOut, 0u32)
             }
         };
 

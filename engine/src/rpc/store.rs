@@ -4,8 +4,11 @@ use alloy::sol_types::SolEvent;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use crate::config::base_addresses::UNISWAP_V4_POOL_MANAGER;
 use crate::dex::{DexPool, DexProtocol, Pool};
-use crate::rpc::abi::{IAerodromeV2Pool, IPancakeV3Pool, IUniswapV2Pair, IUniswapV3Pool};
+use crate::rpc::abi::{
+    IAerodromeV2Pool, IPancakeV3Pool, IUniswapV2Pair, IUniswapV3Pool, IUniswapV4PoolManager,
+};
 
 /// 池子状态更新通知事件（供 M3 套利策略引擎实时消费）
 #[derive(Debug, Clone)]
@@ -16,14 +19,20 @@ pub struct PoolUpdateEvent {
     pub tx_hash: Option<B256>,
     /// 是否为链重组（Reorg）回滚日志（`log.removed == true`）
     pub is_reorg: bool,
+    /// `true` 表示来自 Flashblocks 完整子块或 `newHeads` 区块边界信号，主循环应立即零等待排空求解（0ms drain delay）
+    pub flush_immediately: bool,
+    /// `true` 表示来自 Base 200ms Flashblocks 预确认流（所在 `block_number` 尚未封块，远程预模拟须使用 `pending` 块而非 `latest`/`number(N)`）
+    pub is_flashblock: bool,
     /// 本机收到该 WS 日志时的单调时钟时间（用于全链路延迟埋点）
     pub received_at: Instant,
 }
 
-/// 本地内存池子状态仓（低延迟读写，无需反复查链；内置 Reorg 脏池隔离与快照克隆）
+/// 本地内存池子状态仓（低延迟读写，无需反复查链；内置 Reorg 脏池隔离、V4 PoolId 索引与快照克隆）
 #[derive(Debug, Default, Clone)]
 pub struct PoolStore {
     pools: HashMap<Address, DexPool>,
+    /// Uniswap V4 32 字节 `PoolId` -> `PoolStore` 合成主键地址
+    v4_pool_id_to_addr: HashMap<B256, Address>,
     /// 遭遇链重组（`log.removed == true`）但尚未完成 Multicall3 全量重同步的脏池集合
     dirty_pools: HashSet<Address>,
 }
@@ -32,14 +41,51 @@ impl PoolStore {
     pub fn new() -> Self {
         Self {
             pools: HashMap::new(),
+            v4_pool_id_to_addr: HashMap::new(),
             dirty_pools: HashSet::new(),
         }
     }
 
     pub fn upsert(&mut self, pool: DexPool) {
         let addr = pool.address();
+        if let DexPool::UniswapV3(ref v3) = pool {
+            if let Some(pid) = v3.v4_pool_id {
+                self.v4_pool_id_to_addr.insert(pid, addr);
+            }
+        }
         self.dirty_pools.remove(&addr);
         self.pools.insert(addr, pool);
+    }
+
+    pub fn get_v4_addr(&self, pool_id: &B256) -> Option<Address> {
+        self.v4_pool_id_to_addr.get(pool_id).copied()
+    }
+
+    pub fn has_v4_pools(&self) -> bool {
+        !self.v4_pool_id_to_addr.is_empty()
+    }
+
+    pub fn v4_pool_ids(&self) -> Vec<B256> {
+        self.v4_pool_id_to_addr.keys().copied().collect()
+    }
+
+    pub fn all_tokens(&self) -> HashSet<Address> {
+        let mut tokens = HashSet::new();
+        for p in self.pools.values() {
+            tokens.insert(p.token0());
+            tokens.insert(p.token1());
+        }
+        tokens
+    }
+
+    pub fn retain<F>(&mut self, mut predicate: F)
+    where
+        F: FnMut(&Address, &DexPool) -> bool,
+    {
+        self.pools.retain(|addr, pool| predicate(addr, pool));
+        self.v4_pool_id_to_addr
+            .retain(|_, addr| self.pools.contains_key(addr));
+        self.dirty_pools.retain(|addr| self.pools.contains_key(addr));
     }
 
     pub fn is_dirty(&self, address: &Address) -> bool {
@@ -82,11 +128,107 @@ impl PoolStore {
         self.pools.values()
     }
 
-    /// 根据链上推送的 Raw Log 增量更新本地池子状态（内置 `log.removed` 链重组回滚保护）
+    /// 根据链上推送的 Raw Log 增量更新本地池子状态（支持 V2/V3/Aero/Pancake/Sushi/Uniswap V4，内置 `log.removed` 链重组回滚保护）
     pub fn apply_log(&mut self, log: &Log) -> Option<PoolUpdateEvent> {
         let received_at = Instant::now();
-        let pool_addr = log.address();
+        let raw_addr = log.address();
         let topic0 = log.topic0()?;
+
+        // Uniswap V4 单例 PoolManager 事件：通过 topic1 (PoolId) 映射到本地合成主键地址
+        if raw_addr == UNISWAP_V4_POOL_MANAGER
+            && (*topic0 == IUniswapV4PoolManager::Swap::SIGNATURE_HASH
+                || *topic0 == IUniswapV4PoolManager::ModifyLiquidity::SIGNATURE_HASH)
+        {
+            let pool_id = *log.topics().get(1)?;
+            let pool_addr = self.v4_pool_id_to_addr.get(&pool_id).copied()?;
+            let pool = self.pools.get_mut(&pool_addr)?;
+
+            if log.removed {
+                if let DexPool::UniswapV3(v3) = pool {
+                    if *topic0 == IUniswapV4PoolManager::ModifyLiquidity::SIGNATURE_HASH {
+                        if let Ok(decoded) =
+                            IUniswapV4PoolManager::ModifyLiquidity::decode_log(&log.inner)
+                        {
+                            let tl = decoded.tickLower.as_i32();
+                            let tu = decoded.tickUpper.as_i32();
+                            if !decoded.liquidityDelta.is_zero() {
+                                let abs_liq =
+                                    u128::try_from(decoded.liquidityDelta.unsigned_abs())
+                                        .unwrap_or(0);
+                                if decoded.liquidityDelta.is_positive() {
+                                    v3.apply_burn(tl, tu, abs_liq);
+                                } else {
+                                    v3.apply_mint(tl, tu, abs_liq);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.dirty_pools.insert(pool_addr);
+                return Some(PoolUpdateEvent {
+                    pool_address: pool_addr,
+                    protocol: DexProtocol::UniswapV4,
+                    block_number: log.block_number,
+                    tx_hash: log.transaction_hash,
+                    is_reorg: true,
+                    flush_immediately: false,
+                    is_flashblock: false,
+                    received_at,
+                });
+            }
+
+            if let DexPool::UniswapV3(v3) = pool {
+                if *topic0 == IUniswapV4PoolManager::Swap::SIGNATURE_HASH {
+                    let decoded = IUniswapV4PoolManager::Swap::decode_log(&log.inner).ok()?;
+                    v3.update_from_swap(
+                        U256::from(decoded.sqrtPriceX96),
+                        decoded.liquidity,
+                        decoded.tick.as_i32(),
+                    );
+                    let fee_u32 = decoded.fee.to::<u32>();
+                    if fee_u32 < 1_000_000 {
+                        v3.fee_pips = fee_u32;
+                    }
+                    return Some(PoolUpdateEvent {
+                        pool_address: pool_addr,
+                        protocol: DexProtocol::UniswapV4,
+                        block_number: log.block_number,
+                        tx_hash: log.transaction_hash,
+                        is_reorg: false,
+                        flush_immediately: false,
+                        is_flashblock: false,
+                        received_at,
+                    });
+                } else if *topic0 == IUniswapV4PoolManager::ModifyLiquidity::SIGNATURE_HASH {
+                    let decoded =
+                        IUniswapV4PoolManager::ModifyLiquidity::decode_log(&log.inner).ok()?;
+                    let tl = decoded.tickLower.as_i32();
+                    let tu = decoded.tickUpper.as_i32();
+                    if !decoded.liquidityDelta.is_zero() {
+                        let abs_liq =
+                            u128::try_from(decoded.liquidityDelta.unsigned_abs()).unwrap_or(0);
+                        if decoded.liquidityDelta.is_positive() {
+                            v3.apply_mint(tl, tu, abs_liq);
+                        } else {
+                            v3.apply_burn(tl, tu, abs_liq);
+                        }
+                    }
+                    return Some(PoolUpdateEvent {
+                        pool_address: pool_addr,
+                        protocol: DexProtocol::UniswapV4,
+                        block_number: log.block_number,
+                        tx_hash: log.transaction_hash,
+                        is_reorg: false,
+                        flush_immediately: false,
+                        is_flashblock: false,
+                        received_at,
+                    });
+                }
+            }
+            return None;
+        }
+
+        let pool_addr = raw_addr;
         let pool = self.pools.get_mut(&pool_addr)?;
 
         if log.removed {
@@ -118,6 +260,8 @@ impl PoolStore {
                 block_number: log.block_number,
                 tx_hash: log.transaction_hash,
                 is_reorg: true,
+                flush_immediately: false,
+                is_flashblock: false,
                 received_at,
             });
         }
@@ -132,6 +276,8 @@ impl PoolStore {
                     block_number: log.block_number,
                     tx_hash: log.transaction_hash,
                     is_reorg: false,
+                    flush_immediately: false,
+                    is_flashblock: false,
                     received_at,
                 })
             }
@@ -144,6 +290,8 @@ impl PoolStore {
                     block_number: log.block_number,
                     tx_hash: log.transaction_hash,
                     is_reorg: false,
+                    flush_immediately: false,
+                    is_flashblock: false,
                     received_at,
                 })
             }
@@ -160,6 +308,8 @@ impl PoolStore {
                     block_number: log.block_number,
                     tx_hash: log.transaction_hash,
                     is_reorg: false,
+                    flush_immediately: false,
+                    is_flashblock: false,
                     received_at,
                 })
             }
@@ -176,6 +326,8 @@ impl PoolStore {
                     block_number: log.block_number,
                     tx_hash: log.transaction_hash,
                     is_reorg: false,
+                    flush_immediately: false,
+                    is_flashblock: false,
                     received_at,
                 })
             }
@@ -192,6 +344,8 @@ impl PoolStore {
                     block_number: log.block_number,
                     tx_hash: log.transaction_hash,
                     is_reorg: false,
+                    flush_immediately: false,
+                    is_flashblock: false,
                     received_at,
                 })
             }
@@ -208,6 +362,8 @@ impl PoolStore {
                     block_number: log.block_number,
                     tx_hash: log.transaction_hash,
                     is_reorg: false,
+                    flush_immediately: false,
+                    is_flashblock: false,
                     received_at,
                 })
             }
@@ -447,6 +603,100 @@ mod tests {
         if let Some(DexPool::UniswapV3(p)) = store.get(&pool_addr) {
             assert_eq!(p.liquidity, 1_000u128);
             assert!(p.ticks.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_apply_uniswap_v4_swap_and_modify_liquidity_logs() {
+        use crate::dex::V4PoolKey;
+        use alloy::primitives::aliases::U24;
+
+        let key = V4PoolKey::hookless(Address::ZERO, USDC, 500, 10).unwrap();
+        let pool_id = key.pool_id();
+        let synth_addr = key.synthetic_address();
+        let mut store = PoolStore::new();
+        store.upsert(DexPool::UniswapV3(UniV3Pool::new_uniswap_v4(
+            key,
+            500,
+            get_sqrt_ratio_at_tick(0).unwrap(),
+            0,
+            10_000u128,
+        )));
+
+        // 1. V4 Swap 事件更新价格/流动性/Tick/费率
+        let new_sqrt_p = get_sqrt_ratio_at_tick(40).unwrap();
+        let swap_ev = IUniswapV4PoolManager::Swap {
+            id: pool_id,
+            sender: address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            amount0: -1000i128,
+            amount1: 1000i128,
+            sqrtPriceX96: U160::from(new_sqrt_p),
+            liquidity: 25_000u128,
+            tick: I24::try_from(40).unwrap(),
+            fee: U24::from(500u32),
+        };
+        let swap_log = Log {
+            inner: alloy::primitives::Log::new_unchecked(
+                UNISWAP_V4_POOL_MANAGER,
+                vec![
+                    IUniswapV4PoolManager::Swap::SIGNATURE_HASH,
+                    pool_id,
+                    swap_ev.sender.into_word(),
+                ],
+                swap_ev.encode_data().into(),
+            ),
+            block_hash: None,
+            block_number: Some(500),
+            block_timestamp: None,
+            transaction_hash: None,
+            transaction_index: None,
+            log_index: Some(1),
+            removed: false,
+        };
+        let ev1 = store.apply_log(&swap_log).expect("should decode V4 Swap");
+        assert_eq!(ev1.protocol, DexProtocol::UniswapV4);
+        assert_eq!(ev1.pool_address, synth_addr);
+        if let Some(DexPool::UniswapV3(p)) = store.get(&synth_addr) {
+            assert_eq!(p.sqrt_price_x96, new_sqrt_p);
+            assert_eq!(p.liquidity, 25_000u128);
+            assert_eq!(p.tick, 40);
+            assert_eq!(p.token0, WETH); // 原生 ETH 自动归一化为 WETH
+        } else {
+            panic!("expected V4 pool");
+        }
+
+        // 2. V4 ModifyLiquidity (+5000) 更新活跃流动性与 Tick 净变化
+        let mod_ev = IUniswapV4PoolManager::ModifyLiquidity {
+            id: pool_id,
+            sender: address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            tickLower: I24::try_from(0).unwrap(),
+            tickUpper: I24::try_from(100).unwrap(),
+            liquidityDelta: I256::try_from(5_000i64).unwrap(),
+            salt: B256::ZERO,
+        };
+        let mod_log = Log {
+            inner: alloy::primitives::Log::new_unchecked(
+                UNISWAP_V4_POOL_MANAGER,
+                vec![
+                    IUniswapV4PoolManager::ModifyLiquidity::SIGNATURE_HASH,
+                    pool_id,
+                    mod_ev.sender.into_word(),
+                ],
+                mod_ev.encode_data().into(),
+            ),
+            block_hash: None,
+            block_number: Some(501),
+            block_timestamp: None,
+            transaction_hash: None,
+            transaction_index: None,
+            log_index: Some(2),
+            removed: false,
+        };
+        assert!(store.apply_log(&mod_log).is_some());
+        if let Some(DexPool::UniswapV3(p)) = store.get(&synth_addr) {
+            assert_eq!(p.liquidity, 30_000u128);
+            assert_eq!(p.ticks.get(&0), Some(&5_000i128));
+            assert_eq!(p.ticks.get(&100), Some(&-5_000i128));
         }
     }
 }
