@@ -219,7 +219,11 @@ pub async fn bootstrap_ws_and_snapshot(
     );
 
     let ws_provider = ProviderBuilder::new()
-        .connect_ws(WsConnect::new(ws_rpc_url))
+        .connect_ws(
+            WsConnect::new(ws_rpc_url)
+                .with_max_retries(1)
+                .with_retry_interval(Duration::from_secs(3)),
+        )
         .await?;
 
     let filter = build_pool_log_filter(watched_addresses);
@@ -527,7 +531,11 @@ pub async fn run_extra_ws_race_loop(
         }
 
         match ProviderBuilder::new()
-            .connect_ws(WsConnect::new(&ws_rpc_url))
+            .connect_ws(
+                WsConnect::new(&ws_rpc_url)
+                    .with_max_retries(1)
+                    .with_retry_interval(Duration::from_secs(3)),
+            )
             .await
         {
             Ok(ws_provider) => {
