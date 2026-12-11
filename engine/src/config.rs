@@ -443,7 +443,7 @@ impl AppConfig {
             .parse::<u64>()
             .context("invalid LIQ_ESTIMATED_GAS_UNITS")?;
         let liq_poll_interval_ms = std::env::var("LIQ_POLL_INTERVAL_MS")
-            .unwrap_or_else(|_| "1000".to_string())
+            .unwrap_or_else(|_| "2000".to_string())
             .parse::<u64>()
             .context("invalid LIQ_POLL_INTERVAL_MS")?
             .max(200);

@@ -1,7 +1,7 @@
 use alloy::primitives::{Address, B256, U256};
 use alloy::providers::Provider;
 use alloy::rpc::types::Filter;
-use alloy::sol_types::SolEvent;
+use alloy::sol_types::{SolCall, SolEvent};
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -26,6 +26,7 @@ use crate::liquidation::types::{
 };
 use crate::ops::alert::{AlertClient, AlertLevel};
 use crate::ops::tg_bot::LiqStatusSnapshot;
+use crate::rpc::abi::IMulticall3;
 use crate::rpc::store::PoolStore;
 use crate::strategy::optimizer::format_eth;
 
@@ -215,48 +216,50 @@ pub async fn run_liquidation_engine<P>(
             continue;
         };
 
-        // 增量拉取新块借贷事件 + 同行清算成交雷达
-        if head_block > last_scanned_block {
-            let scan_from = last_scanned_block + 1;
-            if config.liq_enable_morpho {
-                sync_morpho_events(&provider, &mut morpho_store, scan_from, head_block, &alerts)
-                    .await;
-            }
-            if config.liq_enable_aave_v3 {
-                sync_aave_events(
-                    &provider,
-                    &mut aave_store,
-                    LendingProtocol::AaveV3,
-                    base_addresses::AAVE_V3_POOL,
-                    scan_from,
-                    head_block,
-                    &alerts,
-                )
-                .await;
-            }
-            if config.liq_enable_seamless {
-                sync_aave_events(
-                    &provider,
-                    &mut aave_store,
-                    LendingProtocol::Seamless,
-                    base_addresses::SEAMLESS_POOL,
-                    scan_from,
-                    head_block,
-                    &alerts,
-                )
-                .await;
-            }
-            last_scanned_block = head_block;
+        // 同块跳过重复轮询：Base 出块间隔 2s，区块未推进时不重复打预言机与日志 RPC
+        if head_block <= last_scanned_block {
+            continue;
+        }
 
-            let cur_aave_borrowers = aave_store
-                .tracked_borrowers
-                .values()
-                .map(|s| s.len())
-                .sum::<usize>();
-            if cur_aave_borrowers > last_saved_aave_borrowers {
-                save_aave_borrower_cache(&aave_store);
-                last_saved_aave_borrowers = cur_aave_borrowers;
-            }
+        // 增量拉取新块借贷事件 + 同行清算成交雷达
+        let scan_from = last_scanned_block + 1;
+        if config.liq_enable_morpho {
+            sync_morpho_events(&provider, &mut morpho_store, scan_from, head_block, &alerts).await;
+        }
+        if config.liq_enable_aave_v3 {
+            sync_aave_events(
+                &provider,
+                &mut aave_store,
+                LendingProtocol::AaveV3,
+                base_addresses::AAVE_V3_POOL,
+                scan_from,
+                head_block,
+                &alerts,
+            )
+            .await;
+        }
+        if config.liq_enable_seamless {
+            sync_aave_events(
+                &provider,
+                &mut aave_store,
+                LendingProtocol::Seamless,
+                base_addresses::SEAMLESS_POOL,
+                scan_from,
+                head_block,
+                &alerts,
+            )
+            .await;
+        }
+        last_scanned_block = head_block;
+
+        let cur_aave_borrowers = aave_store
+            .tracked_borrowers
+            .values()
+            .map(|s| s.len())
+            .sum::<usize>();
+        if cur_aave_borrowers > last_saved_aave_borrowers {
+            save_aave_borrower_cache(&aave_store);
+            last_saved_aave_borrowers = cur_aave_borrowers;
         }
 
         // 刷新 Morpho 预言机价格 & 市场总债务（每轮刷价格，每 10 轮刷市场复利）
@@ -860,6 +863,8 @@ async fn sync_morpho_events<P: Provider + Clone>(
     }
 }
 
+/// 通过 Multicall3 单次 RPC 批量刷新所有 Morpho 市场预言机价格（可选同时刷新市场总借贷复利），
+/// 将 45+ 次独立 HTTP 请求压缩为 1 次请求，彻底避免公共 RPC 429 限流。
 async fn refresh_morpho_oracles<P: Provider + Clone>(
     provider: &P,
     store: &mut MorphoStore,
@@ -870,38 +875,60 @@ async fn refresh_morpho_oracles<P: Provider + Clone>(
         .values()
         .map(|m| (m.id, m.oracle))
         .collect();
+    if market_list.is_empty() {
+        return;
+    }
 
-    let updates: Vec<_> = stream::iter(market_list)
-        .map(|(mid, oracle_addr)| {
-            let p = provider.clone();
-            async move {
-                let oracle = IMorphoOracle::new(oracle_addr, p.clone());
-                let price = oracle.price().call().await.ok();
-                let totals = if refresh_market_totals {
-                    let morpho = IMorphoBlue::new(base_addresses::MORPHO_BLUE, p);
-                    morpho.market(mid).call().await.ok().map(|s| {
-                        (s.totalBorrowAssets, s.totalBorrowShares, s.lastUpdate)
-                    })
-                } else {
-                    None
-                };
-                (mid, price, totals)
-            }
-        })
-        .buffer_unordered(RPC_CONCURRENCY)
-        .collect()
-        .await;
-
-    for (mid, price_opt, totals_opt) in updates {
-        if let Some(price) = price_opt {
-            store.update_oracle_price(mid, price);
+    let price_calldata = IMorphoOracle::priceCall {}.abi_encode();
+    let mut calls = Vec::with_capacity(if refresh_market_totals {
+        market_list.len() * 2
+    } else {
+        market_list.len()
+    });
+    for &(_, oracle_addr) in &market_list {
+        calls.push(IMulticall3::Call3 {
+            target: oracle_addr,
+            allowFailure: true,
+            callData: price_calldata.clone().into(),
+        });
+    }
+    if refresh_market_totals {
+        for &(mid, _) in &market_list {
+            calls.push(IMulticall3::Call3 {
+                target: base_addresses::MORPHO_BLUE,
+                allowFailure: true,
+                callData: IMorphoBlue::marketCall { id: mid }.abi_encode().into(),
+            });
         }
-        if let Some((assets, shares, last_upd)) = totals_opt {
-            if let Some(mut m) = store.markets.get(&mid).cloned() {
-                m.total_borrow_assets = assets;
-                m.total_borrow_shares = shares;
-                m.last_update = last_upd;
-                store.upsert_market(m);
+    }
+
+    let mc = IMulticall3::new(base_addresses::MULTICALL3, provider.clone());
+    let Ok(results) = mc.aggregate3(calls).call().await else {
+        return;
+    };
+
+    let n = market_list.len();
+    for (idx, &(mid, _)) in market_list.iter().enumerate() {
+        if let Some(res) = results.get(idx) {
+            if res.success && res.returnData.len() >= 32 {
+                let price = U256::from_be_slice(&res.returnData[..32]);
+                store.update_oracle_price(mid, price);
+            }
+        }
+        if refresh_market_totals {
+            if let Some(res) = results.get(n + idx) {
+                if res.success {
+                    if let Ok(decoded) =
+                        IMorphoBlue::marketCall::abi_decode_returns(&res.returnData)
+                    {
+                        if let Some(mut m) = store.markets.get(&mid).cloned() {
+                            m.total_borrow_assets = decoded.totalBorrowAssets;
+                            m.total_borrow_shares = decoded.totalBorrowShares;
+                            m.last_update = decoded.lastUpdate;
+                            store.upsert_market(m);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1095,60 +1122,106 @@ async fn refresh_aave_positions<P: Provider + Clone>(
     } else {
         store.critical_borrowers(protocol)
     };
+    if targets.is_empty() {
+        return;
+    }
 
-    let results: Vec<_> = stream::iter(targets)
-        .map(|borrower| {
-            let p = provider.clone();
-            let reserves = reserve_assets.clone();
-            async move {
-                let pool = IAaveV3Pool::new(pool_addr, p.clone());
-                let acct = pool.getUserAccountData(borrower).call().await.ok()?;
-                if acct.totalDebtBase.is_zero() {
-                    return Some((borrower, None));
-                }
+    // 通过 Multicall3 批量拉取所有目标借款人的 getUserAccountData（每批 120 人仅需 1 次 RPC）
+    let mc = IMulticall3::new(base_addresses::MULTICALL3, provider.clone());
+    let mut near_liq_borrowers: Vec<(Address, U256, U256, U256)> = Vec::new();
 
-                let mut collaterals = Vec::new();
-                let mut debts = Vec::new();
-                if acct.healthFactor < AAVE_HF_ONE + U256::from(50_000_000_000_000_000u128) {
-                    let dp = IAaveV3DataProvider::new(data_provider_addr, p);
-                    for asset in reserves {
-                        if let Ok(ud) = dp.getUserReserveData(asset, borrower).call().await {
-                            if ud.usageAsCollateralEnabled && !ud.currentATokenBalance.is_zero() {
-                                collaterals.push((asset, ud.currentATokenBalance));
-                            }
-                            let total_debt = ud.currentVariableDebt + ud.currentStableDebt;
-                            if !total_debt.is_zero() {
-                                debts.push((asset, total_debt));
-                            }
-                        }
-                    }
-                }
-
-                Some((
-                    borrower,
-                    Some(AaveUserPosition {
-                        protocol,
-                        pool: pool_addr,
-                        borrower,
-                        health_factor: acct.healthFactor,
-                        total_collateral_base: acct.totalCollateralBase,
-                        total_debt_base: acct.totalDebtBase,
-                        collaterals,
-                        debts,
-                    }),
-                ))
+    for chunk in targets.chunks(120) {
+        let calls: Vec<IMulticall3::Call3> = chunk
+            .iter()
+            .map(|&borrower| IMulticall3::Call3 {
+                target: pool_addr,
+                allowFailure: true,
+                callData: IAaveV3Pool::getUserAccountDataCall { user: borrower }
+                    .abi_encode()
+                    .into(),
+            })
+            .collect();
+        let Ok(results) = mc.aggregate3(calls).call().await else {
+            continue;
+        };
+        for (&borrower, res) in chunk.iter().zip(results.into_iter()) {
+            if !res.success {
+                continue;
             }
-        })
-        .buffer_unordered(RPC_CONCURRENCY)
-        .collect()
-        .await;
-
-    for (borrower, pos_opt) in results.into_iter().flatten() {
-        match pos_opt {
-            Some(pos) => store.upsert_position(pos),
-            None => {
+            let Ok(acct) = IAaveV3Pool::getUserAccountDataCall::abi_decode_returns(&res.returnData)
+            else {
+                continue;
+            };
+            if acct.totalDebtBase.is_zero() {
                 store.positions.remove(&(protocol, borrower));
+                continue;
+            }
+            if acct.healthFactor < AAVE_HF_ONE + U256::from(50_000_000_000_000_000u128) {
+                near_liq_borrowers.push((
+                    borrower,
+                    acct.healthFactor,
+                    acct.totalCollateralBase,
+                    acct.totalDebtBase,
+                ));
+            } else {
+                store.upsert_position(AaveUserPosition {
+                    protocol,
+                    pool: pool_addr,
+                    borrower,
+                    health_factor: acct.healthFactor,
+                    total_collateral_base: acct.totalCollateralBase,
+                    total_debt_base: acct.totalDebtBase,
+                    collaterals: Vec::new(),
+                    debts: Vec::new(),
+                });
             }
         }
+    }
+
+    // 仅对 HF < 1.05 的极少数高危用户，用 Multicall3 一次拉齐逐资产抵押/债务明细
+    for (borrower, health_factor, total_collateral_base, total_debt_base) in near_liq_borrowers {
+        let calls: Vec<IMulticall3::Call3> = reserve_assets
+            .iter()
+            .map(|&asset| IMulticall3::Call3 {
+                target: data_provider_addr,
+                allowFailure: true,
+                callData: IAaveV3DataProvider::getUserReserveDataCall {
+                    asset,
+                    user: borrower,
+                }
+                .abi_encode()
+                .into(),
+            })
+            .collect();
+        let mut collaterals = Vec::new();
+        let mut debts = Vec::new();
+        if let Ok(results) = mc.aggregate3(calls).call().await {
+            for (&asset, res) in reserve_assets.iter().zip(results.into_iter()) {
+                if !res.success {
+                    continue;
+                }
+                if let Ok(ud) =
+                    IAaveV3DataProvider::getUserReserveDataCall::abi_decode_returns(&res.returnData)
+                {
+                    if ud.usageAsCollateralEnabled && !ud.currentATokenBalance.is_zero() {
+                        collaterals.push((asset, ud.currentATokenBalance));
+                    }
+                    let total_debt = ud.currentVariableDebt + ud.currentStableDebt;
+                    if !total_debt.is_zero() {
+                        debts.push((asset, total_debt));
+                    }
+                }
+            }
+        }
+        store.upsert_position(AaveUserPosition {
+            protocol,
+            pool: pool_addr,
+            borrower,
+            health_factor,
+            total_collateral_base,
+            total_debt_base,
+            collaterals,
+            debts,
+        });
     }
 }
