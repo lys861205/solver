@@ -1458,12 +1458,49 @@ fn release_inflight_pools(
 
 /// 后台 B+1 块存活率复检结果
 struct NextBlockCheckResult {
+    route_key: Vec<Address>,
+    route_tokens: Vec<Address>,
     verified_block: u64,
     target_block: u64,
     initial_net_wei: U256,
     next_block_net_wei: U256,
     ticks_crossed: u32,
     survived: bool,
+}
+
+/// 方案 2（滞留假机会自动隔离）：持久化自动毒币/含税币黑名单文件路径
+const AUTO_TOKEN_BLACKLIST_PATH: &str = "./data/auto_token_blacklist.json";
+
+fn load_auto_token_blacklist() -> HashSet<Address> {
+    let Ok(content) = std::fs::read_to_string(AUTO_TOKEN_BLACKLIST_PATH) else {
+        return HashSet::new();
+    };
+    let Ok(addrs) = serde_json::from_str::<Vec<String>>(&content) else {
+        return HashSet::new();
+    };
+    addrs
+        .into_iter()
+        .filter_map(|s| s.parse::<Address>().ok())
+        .collect()
+}
+
+fn save_auto_token_blacklist(set: &HashSet<Address>) {
+    if let Some(parent) = std::path::Path::new(AUTO_TOKEN_BLACKLIST_PATH).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let list: Vec<String> = set.iter().map(|a| format!("{a:#x}")).collect();
+    if let Ok(json) = serde_json::to_string_pretty(&list) {
+        let _ = std::fs::write(AUTO_TOKEN_BLACKLIST_PATH, json);
+    }
+}
+
+/// 判断两个净利数值是否基本一致（差值 <= 2%，用于识别全网没人吃的滞留税币/蜜罐假机会）
+fn is_nearly_same_profit(a: U256, b: U256) -> bool {
+    if a.is_zero() || b.is_zero() {
+        return false;
+    }
+    let diff = if a >= b { a - b } else { b - a };
+    diff.saturating_mul(U256::from(100u64)) <= a.saturating_mul(U256::from(2u64))
 }
 
 /// 异步在下一个区块（B+1）复核同一套利路径是否仍然存活（不阻塞主事件循环）
@@ -1536,8 +1573,20 @@ fn spawn_next_block_survival_check<P>(
         match next_res {
             Ok(v) => {
                 let survived = v.net_profit_wei >= min_profit_wei;
+                let route_key: Vec<Address> = opp.hops.iter().map(|h| h.pool_address).collect();
+                let mut route_tokens: Vec<Address> = Vec::with_capacity(opp.hops.len() * 2);
+                for h in &opp.hops {
+                    if !route_tokens.contains(&h.token_in) {
+                        route_tokens.push(h.token_in);
+                    }
+                    if !route_tokens.contains(&h.token_out) {
+                        route_tokens.push(h.token_out);
+                    }
+                }
                 let _ = tx
                     .send(NextBlockCheckResult {
+                        route_key,
+                        route_tokens,
                         verified_block,
                         target_block,
                         initial_net_wei,
@@ -1699,12 +1748,29 @@ async fn main() -> Result<()> {
         .l1_data_fee_wei
         .store(initial_l1_u64, Ordering::Relaxed);
 
+    // 加载并合并运行期自动发现的毒币/含税币黑名单（重启自动继承）
+    let mut auto_blacklisted_tokens = load_auto_token_blacklist();
+    if !auto_blacklisted_tokens.is_empty() {
+        info!(
+            count = auto_blacklisted_tokens.len(),
+            path = AUTO_TOKEN_BLACKLIST_PATH,
+            "Loaded persisted auto-blacklisted phantom/tax tokens"
+        );
+    }
+    let mut combined_token_blacklist = cfg.token_blacklist.clone();
+    combined_token_blacklist.extend(auto_blacklisted_tokens.iter().copied());
+    // 14 个核心蓝筹代币保护集合：自动隔离永不误伤核心白名单币种
+    let core_protected_tokens: HashSet<Address> = token_pairs
+        .iter()
+        .flat_map(|&(a, b)| [a, b])
+        .collect();
+
     let dyn_cfg = DynamicDiscoveryConfig {
         enabled: cfg.dynamic_discovery_enabled,
         lookback_blocks: cfg.dynamic_discovery_lookback_blocks,
         max_pools: cfg.dynamic_max_pools,
         extra_tokens: cfg.extra_tokens.clone(),
-        token_blacklist: cfg.token_blacklist.clone(),
+        token_blacklist: combined_token_blacklist,
     };
 
     // 2. 零盲窗冷启动：先连 WS 订阅并缓冲日志 -> 锚定单一块高并发 Multicall3 快照（含 Uniswap V4 + 动态活跃长尾池） -> 重放 >snapshot_block 日志并建图
@@ -2379,7 +2445,13 @@ async fn main() -> Result<()> {
     let mut prev_tg_nb_checked: u64 = 0;
     let mut prev_tg_nb_survived: u64 = 0;
     let mut prev_tg_survived_net_wei = U256::ZERO;
+    let mut last_large_survived_tg: Option<(Instant, U256)> = None;
+    // 方案 2：滞留假机会追踪器 route_key -> (上次净利, 连续同净利存活次数)
+    let mut phantom_tracker: HashMap<Vec<Address>, (U256, u32)> = HashMap::new();
+    const PHANTOM_MIN_NET_WEI: u64 = 200_000_000_000_000; // 0.0002 ETH 以上才判滞留毒币
+    const PHANTOM_CONSECUTIVE_LIMIT: u32 = 3; // 连续 3 次 B+1 同净利没人吃即自动隔离
     const TG_LARGE_SURVIVED_NET_WEI: u64 = 500_000_000_000_000; // 0.0005 ETH
+    const TG_LARGE_SURVIVED_COOLDOWN_SECS: u64 = 300; // 同类大额存活提醒至少间隔 5 分钟，杜绝毒池/重复单刷屏
 
     loop {
         tokio::select! {
@@ -2653,6 +2725,12 @@ async fn main() -> Result<()> {
                     .is_some_and(|c| c.has_idle_signer(SignerLane::DexArb));
                 let mut actionable_opps: Vec<(Vec<Address>, ArbOpportunity)> = Vec::new();
                 for opp in top_opps {
+                    if opp.hops.iter().any(|h| {
+                        auto_blacklisted_tokens.contains(&h.token_in)
+                            || auto_blacklisted_tokens.contains(&h.token_out)
+                    }) {
+                        continue;
+                    }
                     shadow.record_opportunity(&opp, cfg.min_profit_wei, batch_block);
                     if opp.net_profit_wei >= cfg.min_profit_wei {
                         let route_key: Vec<Address> =
@@ -2867,6 +2945,64 @@ async fn main() -> Result<()> {
             Some(res) = next_block_rx.recv() => {
                 shadow.record_next_block_check(res.survived, res.next_block_net_wei);
                 if res.survived {
+                    // 方案 2：检测滞留假机会（连续 3 次 B+1 同净利没人吃 => 自动隔离其中的非蓝筹长尾税币/蜜罐）
+                    let mut quarantined_phantom = false;
+                    if res.next_block_net_wei >= U256::from(PHANTOM_MIN_NET_WEI) {
+                        let entry = phantom_tracker
+                            .entry(res.route_key.clone())
+                            .or_insert((res.next_block_net_wei, 0));
+                        if entry.1 == 0 || is_nearly_same_profit(entry.0, res.next_block_net_wei) {
+                            entry.0 = res.next_block_net_wei;
+                            entry.1 = entry.1.saturating_add(1);
+                        } else {
+                            entry.0 = res.next_block_net_wei;
+                            entry.1 = 1;
+                        }
+                        if entry.1 >= PHANTOM_CONSECUTIVE_LIMIT {
+                            let suspects: Vec<Address> = res
+                                .route_tokens
+                                .iter()
+                                .copied()
+                                .filter(|t| {
+                                    !core_protected_tokens.contains(t)
+                                        && !auto_blacklisted_tokens.contains(t)
+                                })
+                                .collect();
+                            if !suspects.is_empty() {
+                                for tok in &suspects {
+                                    auto_blacklisted_tokens.insert(*tok);
+                                }
+                                save_auto_token_blacklist(&auto_blacklisted_tokens);
+                                let tok_list = suspects
+                                    .iter()
+                                    .map(|a| format!("{a:#x}"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                warn!(
+                                    tokens = %tok_list,
+                                    stuck_net = %format_eth(res.next_block_net_wei),
+                                    hits = entry.1,
+                                    path = AUTO_TOKEN_BLACKLIST_PATH,
+                                    "[AUTO-BLACKLIST] Phantom/tax token detected (stuck across B+1); auto-quarantined"
+                                );
+                                alerts.notify(
+                                    format!("auto_blacklist_{}", tok_list),
+                                    AlertLevel::Warn,
+                                    "🛡️ 毒币/税币已自动隔离",
+                                    format!(
+                                        "隔离代币: {}\n滞留净利: {}\n连续存活次数: {} 次\n已落盘: {}",
+                                        tok_list,
+                                        format_eth(res.next_block_net_wei),
+                                        entry.1,
+                                        AUTO_TOKEN_BLACKLIST_PATH,
+                                    ),
+                                );
+                                phantom_tracker.remove(&res.route_key);
+                                quarantined_phantom = true;
+                            }
+                        }
+                    }
+
                     info!(
                         verified_block = res.verified_block,
                         target_block = res.target_block,
@@ -2875,22 +3011,40 @@ async fn main() -> Result<()> {
                         ticks_crossed = res.ticks_crossed,
                         "[NEXT-BLOCK SURVIVED] Opportunity STILL profitable at B+1!"
                     );
-                    if res.next_block_net_wei >= U256::from(TG_LARGE_SURVIVED_NET_WEI) {
-                        alerts.notify(
-                            format!("large_survived_{}", res.target_block),
-                            AlertLevel::Info,
-                            "💎 大额套利存活 (B+1)",
-                            format!(
-                                "验证区块: {}\n目标区块: {}\n初始预估净利: {}\nB+1 存活净利: {}\n跨 Tick 数: {}",
-                                res.verified_block,
-                                res.target_block,
-                                format_eth(res.initial_net_wei),
-                                format_eth(res.next_block_net_wei),
-                                res.ticks_crossed,
-                            ),
-                        );
+                    if !quarantined_phantom
+                        && res.next_block_net_wei >= U256::from(TG_LARGE_SURVIVED_NET_WEI)
+                    {
+                        let should_push = match last_large_survived_tg {
+                            None => true,
+                            Some((prev_at, prev_net)) => {
+                                // 相同净利（多为含税/异常代币滞留单）至少冷却 15 分钟；不同机会冷却 5 分钟
+                                let min_gap = if prev_net == res.next_block_net_wei {
+                                    Duration::from_secs(TG_LARGE_SURVIVED_COOLDOWN_SECS * 3)
+                                } else {
+                                    Duration::from_secs(TG_LARGE_SURVIVED_COOLDOWN_SECS)
+                                };
+                                prev_at.elapsed() >= min_gap
+                            }
+                        };
+                        if should_push {
+                            last_large_survived_tg = Some((Instant::now(), res.next_block_net_wei));
+                            alerts.notify(
+                                "large_survived_arb",
+                                AlertLevel::Info,
+                                "💎 大额套利存活 (B+1)",
+                                format!(
+                                    "验证区块: {}\n目标区块: {}\n初始预估净利: {}\nB+1 存活净利: {}\n跨 Tick 数: {}",
+                                    res.verified_block,
+                                    res.target_block,
+                                    format_eth(res.initial_net_wei),
+                                    format_eth(res.next_block_net_wei),
+                                    res.ticks_crossed,
+                                ),
+                            );
+                        }
                     }
                 } else {
+                    phantom_tracker.remove(&res.route_key);
                     warn!(
                         verified_block = res.verified_block,
                         target_block = res.target_block,
