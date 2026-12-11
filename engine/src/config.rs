@@ -65,6 +65,15 @@ pub mod base_addresses {
     // Base 官方基础设施合约（Multicall3 + OP Stack L1 GasPriceOracle）
     pub const MULTICALL3: Address = address!("cA11bde05977b3631167028862bE2a173976CA11");
     pub const GAS_PRICE_ORACLE: Address = address!("420000000000000000000000000000000000000F");
+
+    // Base 官方借贷协议（引擎 C：零本金原子清算 Phase 1）
+    pub const MORPHO_BLUE: Address = address!("BBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb");
+    pub const AAVE_V3_POOL: Address = address!("A238Dd80C259a72e81d7e4664a9801593F98d1c5");
+    pub const AAVE_V3_ORACLE: Address = address!("2Cc0Fc26eD4563A5ce5e8bdcfe1A2878676Ae156");
+    pub const AAVE_V3_DATA_PROVIDER: Address = address!("2d8A3C5677189723C4cB8873CfC9C8976FDF38Ac");
+    pub const SEAMLESS_POOL: Address = address!("8F44Fd754285aa6A2b8B9B97739B79746e0475a7");
+    pub const SEAMLESS_ORACLE: Address = address!("FDd4e83890BCcd1fbF9b10d71a5cc0a738753b01");
+    pub const SEAMLESS_DATA_PROVIDER: Address = address!("2A0979257105834789bC6b9E1B00446DFbA8dFBa");
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +152,18 @@ pub struct AppConfig {
     pub telegram_bot_token: Option<String>,
     pub telegram_chat_id: Option<String>,
     pub alert_webhook_url: Option<String>,
+    // 引擎 C：零本金原子清算引擎（Morpho Blue + Aave V3 + Seamless）
+    pub enable_liquidations: bool,
+    pub liq_shadow_mode: bool,
+    pub liq_executor_address: Option<Address>,
+    pub liq_min_profit_wei: U256,
+    pub liq_bribe_bps: u64,
+    pub liq_estimated_gas_units: u64,
+    pub liq_poll_interval_ms: u64,
+    pub liq_lookback_blocks: u64,
+    pub liq_enable_morpho: bool,
+    pub liq_enable_aave_v3: bool,
+    pub liq_enable_seamless: bool,
 }
 
 impl AppConfig {
@@ -393,6 +414,56 @@ impl AppConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let enable_liquidations = std::env::var("ENABLE_LIQUIDATIONS")
+            .unwrap_or_else(|_| "false".to_string())
+            .parse::<bool>()
+            .context("invalid ENABLE_LIQUIDATIONS boolean")?;
+        let liq_shadow_mode = std::env::var("LIQ_SHADOW_MODE")
+            .unwrap_or_else(|_| "true".to_string())
+            .parse::<bool>()
+            .context("invalid LIQ_SHADOW_MODE boolean")?;
+        let liq_executor_address = std::env::var("LIQ_EXECUTOR_ADDRESS")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| Address::from_str(s.trim()))
+            .transpose()
+            .context("invalid LIQ_EXECUTOR_ADDRESS")?;
+        let liq_min_profit_wei = U256::from_str(
+            &std::env::var("LIQ_MIN_PROFIT_WEI")
+                .unwrap_or_else(|_| "500000000000000".to_string()),
+        )
+        .context("invalid LIQ_MIN_PROFIT_WEI")?;
+        let liq_bribe_bps = std::env::var("LIQ_BRIBE_BPS")
+            .unwrap_or_else(|_| "7500".to_string())
+            .parse::<u64>()
+            .context("invalid LIQ_BRIBE_BPS")?
+            .min(9_500);
+        let liq_estimated_gas_units = std::env::var("LIQ_ESTIMATED_GAS_UNITS")
+            .unwrap_or_else(|_| "380000".to_string())
+            .parse::<u64>()
+            .context("invalid LIQ_ESTIMATED_GAS_UNITS")?;
+        let liq_poll_interval_ms = std::env::var("LIQ_POLL_INTERVAL_MS")
+            .unwrap_or_else(|_| "1000".to_string())
+            .parse::<u64>()
+            .context("invalid LIQ_POLL_INTERVAL_MS")?
+            .max(200);
+        let liq_lookback_blocks = std::env::var("LIQ_LOOKBACK_BLOCKS")
+            .unwrap_or_else(|_| "10000".to_string())
+            .parse::<u64>()
+            .context("invalid LIQ_LOOKBACK_BLOCKS")?;
+        let liq_enable_morpho = std::env::var("LIQ_ENABLE_MORPHO")
+            .unwrap_or_else(|_| "true".to_string())
+            .parse::<bool>()
+            .context("invalid LIQ_ENABLE_MORPHO boolean")?;
+        let liq_enable_aave_v3 = std::env::var("LIQ_ENABLE_AAVE_V3")
+            .unwrap_or_else(|_| "true".to_string())
+            .parse::<bool>()
+            .context("invalid LIQ_ENABLE_AAVE_V3 boolean")?;
+        let liq_enable_seamless = std::env::var("LIQ_ENABLE_SEAMLESS")
+            .unwrap_or_else(|_| "true".to_string())
+            .parse::<bool>()
+            .context("invalid LIQ_ENABLE_SEAMLESS boolean")?;
+
         Ok(Self {
             chain_id: base_addresses::CHAIN_ID,
             http_rpc_url,
@@ -438,6 +509,17 @@ impl AppConfig {
             telegram_bot_token,
             telegram_chat_id,
             alert_webhook_url,
+            enable_liquidations,
+            liq_shadow_mode,
+            liq_executor_address,
+            liq_min_profit_wei,
+            liq_bribe_bps,
+            liq_estimated_gas_units,
+            liq_poll_interval_ms,
+            liq_lookback_blocks,
+            liq_enable_morpho,
+            liq_enable_aave_v3,
+            liq_enable_seamless,
         })
     }
 }

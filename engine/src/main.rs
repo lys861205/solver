@@ -2,6 +2,7 @@ pub mod config;
 pub mod dex;
 pub mod exec;
 pub mod intent;
+pub mod liquidation;
 pub mod math;
 pub mod ops;
 pub mod rpc;
@@ -2239,6 +2240,23 @@ async fn main() -> Result<()> {
         }
     }
 
+    // 5.1 启动引擎 C：Base 零本金原子清算引擎（Morpho Blue + Aave V3 + Seamless，共享本地 PoolStore 变现路由与 Telegram 告警）
+    if cfg.enable_liquidations {
+        let liq_provider = http_provider.clone();
+        let liq_cfg = cfg.clone();
+        let liq_store = Arc::clone(&store);
+        let liq_alerts = alerts.clone();
+        tokio::spawn(async move {
+            crate::liquidation::run_liquidation_engine(
+                liq_provider,
+                liq_cfg,
+                liq_store,
+                liq_alerts,
+            )
+            .await;
+        });
+    }
+
     // 6. 双引擎并发主事件循环（tokio::select! 共享 PoolStore + QuoterV2 + RiskGuard + TxTracker）
     let mut shadow = ShadowTracker::new();
     let mut intent_shadow = IntentShadowTracker::new();
@@ -2323,14 +2341,24 @@ async fn main() -> Result<()> {
     alerts.notify(
         "solver_started",
         AlertLevel::Info,
-        "Base Dual-Engine Solver Started",
+        "🚀 Base Solver 主引擎已启动",
         format!(
-            "shadow_mode={}, min_profit={}, max_daily_loss={}",
-            cfg.shadow_mode,
+            "运行模式: {}\n最低净利门槛: {}\n单日止损线: {}",
+            if cfg.shadow_mode { "SHADOW（影子模式）" } else { "LIVE（实盘模式）" },
             format_eth(cfg.min_profit_wei),
             format_eth(cfg.max_daily_loss_wei)
         ),
     );
+
+    // Telegram 每 10 分钟 DEX 搬砖汇总定时器和区间快照游标
+    let mut tg_summary_tick = tokio::time::interval(Duration::from_secs(600));
+    tg_summary_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tg_summary_tick.tick().await; // 跳过 t=0 立即触发
+    let mut prev_tg_verified_hits: u64 = 0;
+    let mut prev_tg_nb_checked: u64 = 0;
+    let mut prev_tg_nb_survived: u64 = 0;
+    let mut prev_tg_survived_net_wei = U256::ZERO;
+    const TG_LARGE_SURVIVED_NET_WEI: u64 = 500_000_000_000_000; // 0.0005 ETH
 
     loop {
         tokio::select! {
@@ -2344,6 +2372,57 @@ async fn main() -> Result<()> {
                     format!("Received {}; draining in-flight transactions", sig),
                 );
                 break;
+            }
+
+            // ---------- Telegram 每 10 分钟 DEX 搬砖汇总卡片 ----------
+            _ = tg_summary_tick.tick() => {
+                let d_verified = shadow.verified_net_hits.saturating_sub(prev_tg_verified_hits);
+                let d_checked = shadow.next_block_checked.saturating_sub(prev_tg_nb_checked);
+                let d_survived = shadow.next_block_survived.saturating_sub(prev_tg_nb_survived);
+                let d_survived_net = shadow
+                    .cumulative_survived_net_profit_wei
+                    .saturating_sub(prev_tg_survived_net_wei);
+
+                prev_tg_verified_hits = shadow.verified_net_hits;
+                prev_tg_nb_checked = shadow.next_block_checked;
+                prev_tg_nb_survived = shadow.next_block_survived;
+                prev_tg_survived_net_wei = shadow.cumulative_survived_net_profit_wei;
+
+                let win_rate = if d_checked > 0 {
+                    format!(
+                        "{}/{} ({:.1}%)",
+                        d_survived,
+                        d_checked,
+                        (d_survived as f64 / d_checked as f64) * 100.0
+                    )
+                } else {
+                    "0/0 (0.0%)".to_string()
+                };
+                let total_rate = if shadow.next_block_checked > 0 {
+                    format!(
+                        "{}/{} ({:.1}%)",
+                        shadow.next_block_survived,
+                        shadow.next_block_checked,
+                        (shadow.next_block_survived as f64 / shadow.next_block_checked as f64) * 100.0
+                    )
+                } else {
+                    "0/0 (0.0%)".to_string()
+                };
+
+                alerts.notify(
+                    "dex_10m_summary",
+                    AlertLevel::Info,
+                    "📊 DEX 套利 10 分钟汇总",
+                    format!(
+                        "近 10 分钟 Quoter 核验: {} 次\n近 10 分钟 B+1 存活: {}\n近 10 分钟存活净利: {}\n累计 B+1 存活: {}\n累计存活净利: {}\n历史单笔最高存活: {}",
+                        d_verified,
+                        win_rate,
+                        format_eth(d_survived_net),
+                        total_rate,
+                        format_eth(shadow.cumulative_survived_net_profit_wei),
+                        format_eth(shadow.best_survived_net_profit_wei),
+                    ),
+                );
             }
 
             // ---------- 分支 A：DEX 池子价格变动 -> 同块自适应/即时冲刷排空 + 纯内存微秒求解 + 异步核验 ----------
@@ -2773,6 +2852,21 @@ async fn main() -> Result<()> {
                         ticks_crossed = res.ticks_crossed,
                         "[NEXT-BLOCK SURVIVED] Opportunity STILL profitable at B+1!"
                     );
+                    if res.next_block_net_wei >= U256::from(TG_LARGE_SURVIVED_NET_WEI) {
+                        alerts.notify(
+                            format!("large_survived_{}", res.target_block),
+                            AlertLevel::Info,
+                            "💎 大额套利存活 (B+1)",
+                            format!(
+                                "验证区块: {}\n目标区块: {}\n初始预估净利: {}\nB+1 存活净利: {}\n跨 Tick 数: {}",
+                                res.verified_block,
+                                res.target_block,
+                                format_eth(res.initial_net_wei),
+                                format_eth(res.next_block_net_wei),
+                                res.ticks_crossed,
+                            ),
+                        );
+                    }
                 } else {
                     warn!(
                         verified_block = res.verified_block,

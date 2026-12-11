@@ -21,6 +21,56 @@ impl AlertLevel {
             AlertLevel::Critical => "[CRITICAL]",
         }
     }
+
+    fn emoji(&self) -> &'static str {
+        match self {
+            AlertLevel::Info => "🟢",
+            AlertLevel::Warn => "🟡",
+            AlertLevel::Critical => "🚨",
+        }
+    }
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// 将告警内容渲染为简洁易读的 Telegram HTML 卡片（自动高亮 `key: value` 与 BaseScan 链接）
+fn format_telegram_html(level: AlertLevel, title: &str, body: &str) -> String {
+    let mut out = format!(
+        "{} <b>{}</b>\n━━━━━━━━━━━━━━━━━━",
+        level.emoji(),
+        escape_html(title)
+    );
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        out.push('\n');
+        if let Some((k, v)) = line.split_once(':') {
+            let k_trim = k.trim();
+            let v_trim = v.trim();
+            if v_trim.starts_with("https://") || v_trim.starts_with("http://") {
+                out.push_str(&format!(
+                    "▸ <b>{}</b>: <a href=\"{}\">点击查看 ↗</a>",
+                    escape_html(k_trim),
+                    escape_html(v_trim)
+                ));
+            } else {
+                out.push_str(&format!(
+                    "▸ <b>{}</b>: <code>{}</code>",
+                    escape_html(k_trim),
+                    escape_html(v_trim)
+                ));
+            }
+        } else {
+            out.push_str(&escape_html(line));
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -64,8 +114,7 @@ impl AlertClient {
             .http1_only()
             .tls_version_max(reqwest::tls::Version::TLS_1_2)
             .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-            .timeout(Duration::from_secs(8))
-            .no_proxy()
+            .timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_default();
 
@@ -94,12 +143,31 @@ impl AlertClient {
 
                 if let Some((ref tok, ref chat_id)) = tg {
                     let url = format!("https://api.telegram.org/bot{}/sendMessage", tok);
+                    let html_text = format_telegram_html(ev.level, &ev.title, &ev.body);
                     let payload = serde_json::json!({
                         "chat_id": chat_id,
-                        "text": text,
+                        "text": html_text,
+                        "parse_mode": "HTML",
+                        "disable_web_page_preview": true,
                     });
-                    if let Err(e) = http.post(&url).json(&payload).send().await {
-                        warn!(error = %e, "Failed to send Telegram alert");
+                    match http.post(&url).json(&payload).send().await {
+                        Ok(resp) => {
+                            let status = resp.status();
+                            if !status.is_success() {
+                                let body = resp.text().await.unwrap_or_default();
+                                warn!(
+                                    status = %status,
+                                    body = %body,
+                                    title = %ev.title,
+                                    "Telegram API rejected alert"
+                                );
+                            } else {
+                                info!(title = %ev.title, "Telegram alert sent");
+                            }
+                        }
+                        Err(e) => {
+                            warn!(error = %e, title = %ev.title, "Failed to send Telegram alert");
+                        }
                     }
                 }
 

@@ -719,6 +719,22 @@ async fn track_single_tx(
                         "[TX CONFIRMED] Live transaction succeeded on-chain!"
                     );
 
+                    alerts.notify(
+                        format!("tx_confirmed_{:#x}", item.tx_hash),
+                        AlertLevel::Info,
+                        format!("💰 实盘成交确认 · {}", item.kind),
+                        format!(
+                            "实际利润: {}\n总 Gas 成本: {}\n累计净 PnL: {}{}\n成交/回退: {} / {}\n交易详情: https://basescan.org/tx/{:#x}",
+                            format_eth(realized_profit_wei),
+                            format_eth(total_gas_cost_wei),
+                            if is_pos { "+" } else { "-" },
+                            format_eth(net),
+                            lg.confirmed_count,
+                            lg.reverted_count,
+                            item.tx_hash,
+                        ),
+                    );
+
                     journal.record(JournalRecord {
                         timestamp_utc: JournalRecord::now_unix_secs(),
                         event_type: "TX_CONFIRMED".to_string(),
