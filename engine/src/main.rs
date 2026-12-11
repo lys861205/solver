@@ -10,7 +10,7 @@ pub mod sim;
 pub mod strategy;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,7 @@ use crate::intent::uniswapx::{
 use crate::ops::alert::{AlertClient, AlertLevel};
 use crate::ops::journal::{load_today_daily_pnl, TradeJournal};
 use crate::ops::metrics::{spawn_metrics_server, SolverMetrics};
+use crate::ops::tg_bot::{spawn_tg_command_bot, LiqStatusSnapshot, TgBotContext};
 use crate::rpc::{build_http_rpc_client, redact_rpc_url};
 use crate::rpc::flashblocks::{
     run_flashblocks_ws_loop, FlashblockReceiptNotifier, LogDedupCache,
@@ -2240,22 +2241,42 @@ async fn main() -> Result<()> {
         }
     }
 
-    // 5.1 启动引擎 C：Base 零本金原子清算引擎（Morpho Blue + Aave V3 + Seamless，共享本地 PoolStore 变现路由与 Telegram 告警）
+    // 5.1 启动引擎 C（零本金原子清算）与 Telegram 双向交互指令 Bot（/status /balance /liq /refill /pause /resume）
+    let remote_paused = Arc::new(AtomicBool::new(false));
+    let liq_snapshot = Arc::new(RwLock::new(LiqStatusSnapshot {
+        enabled: cfg.enable_liquidations,
+        shadow_mode: cfg.liq_shadow_mode,
+        ..Default::default()
+    }));
+
     if cfg.enable_liquidations {
         let liq_provider = http_provider.clone();
         let liq_cfg = cfg.clone();
         let liq_store = Arc::clone(&store);
         let liq_alerts = alerts.clone();
+        let liq_paused = Arc::clone(&remote_paused);
+        let liq_snap = Arc::clone(&liq_snapshot);
         tokio::spawn(async move {
             crate::liquidation::run_liquidation_engine(
                 liq_provider,
                 liq_cfg,
                 liq_store,
                 liq_alerts,
+                liq_paused,
+                liq_snap,
             )
             .await;
         });
     }
+
+    spawn_tg_command_bot(TgBotContext {
+        provider: http_provider.clone(),
+        config: cfg.clone(),
+        pool_store: Arc::clone(&store),
+        latest_block: Arc::clone(&latest_block_number),
+        paused: Arc::clone(&remote_paused),
+        liq_snapshot: Arc::clone(&liq_snapshot),
+    });
 
     // 6. 双引擎并发主事件循环（tokio::select! 共享 PoolStore + QuoterV2 + RiskGuard + TxTracker）
     let mut shadow = ShadowTracker::new();
@@ -2649,7 +2670,9 @@ async fn main() -> Result<()> {
                     }
                 }
 
-                if !cfg.shadow_mode && actionable_opps.len() >= 2 {
+                let effective_shadow_mode =
+                    cfg.shadow_mode || remote_paused.load(Ordering::Relaxed);
+                if !effective_shadow_mode && actionable_opps.len() >= 2 {
                     if let Some(ref client) = executor_client {
                         let batch_key: Vec<Address> = actionable_opps
                             .iter()
@@ -2730,7 +2753,7 @@ async fn main() -> Result<()> {
                         current_gas_price,
                         cur_l1_fee_wei,
                         cfg.min_profit_wei,
-                        cfg.shadow_mode,
+                        effective_shadow_mode,
                         opp,
                     );
 
@@ -2825,7 +2848,7 @@ async fn main() -> Result<()> {
                         current_gas_price,
                         cur_l1_fee_wei,
                         cfg.min_profit_wei,
-                        cfg.shadow_mode,
+                        cfg.shadow_mode || remote_paused.load(Ordering::Relaxed),
                         plan,
                     );
                     if dispatched {

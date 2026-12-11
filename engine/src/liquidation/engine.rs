@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -24,6 +25,7 @@ use crate::liquidation::types::{
     IMorphoBlue, IMorphoOracle, LendingProtocol, MorphoMarket,
 };
 use crate::ops::alert::{AlertClient, AlertLevel};
+use crate::ops::tg_bot::LiqStatusSnapshot;
 use crate::rpc::store::PoolStore;
 use crate::strategy::optimizer::format_eth;
 
@@ -61,6 +63,8 @@ pub async fn run_liquidation_engine<P>(
     config: AppConfig,
     pool_store: Arc<RwLock<PoolStore>>,
     alerts: AlertClient,
+    paused: Arc<AtomicBool>,
+    liq_snapshot: Arc<RwLock<LiqStatusSnapshot>>,
 ) where
     P: Provider + Clone + Send + Sync + 'static,
 {
@@ -292,21 +296,38 @@ pub async fn run_liquidation_engine<P>(
         };
         let aave_liqs = aave_store.find_liquidatable();
 
+        let min_hf_str = aave_store
+            .positions
+            .values()
+            .map(|p| p.health_factor)
+            .min()
+            .map(|hf| {
+                let scaled: u128 = (hf / U256::from(1_000_000_000_000_000u64))
+                    .try_into()
+                    .unwrap_or(999_999);
+                format!("{:.4}", scaled as f64 / 1000.0)
+            })
+            .unwrap_or_else(|| "N/A".to_string());
+        let critical_aave = aave_store.critical_borrowers(LendingProtocol::AaveV3).len()
+            + aave_store.critical_borrowers(LendingProtocol::Seamless).len();
+
+        // 实时刷新 Telegram `/liq` 指令共享快照
+        {
+            let mut snap = liq_snapshot.write().await;
+            snap.enabled = true;
+            snap.shadow_mode = config.liq_shadow_mode;
+            snap.head_block = head_block;
+            snap.morpho_markets = morpho_store.markets.len();
+            snap.morpho_positions = morpho_store.positions.len();
+            snap.morpho_liq = morpho_liqs.len();
+            snap.aave_positions = aave_store.positions.len();
+            snap.aave_critical = critical_aave;
+            snap.aave_liq = aave_liqs.len();
+            snap.min_hf_str = min_hf_str.clone();
+        }
+
         // 每 60 秒输出一次心跳
         if last_heartbeat.elapsed() >= Duration::from_secs(HEARTBEAT_INTERVAL_SECS) {
-            let min_hf_f64 = aave_store
-                .positions
-                .values()
-                .map(|p| p.health_factor)
-                .min()
-                .map(|hf| {
-                    let scaled: u128 = (hf / U256::from(1_000_000_000_000_000u64))
-                        .try_into()
-                        .unwrap_or(999_999);
-                    scaled as f64 / 1000.0
-                });
-            let critical_aave = aave_store.critical_borrowers(LendingProtocol::AaveV3).len()
-                + aave_store.critical_borrowers(LendingProtocol::Seamless).len();
             info!(
                 "[LIQ][HEARTBEAT] block={} morpho_markets={} morpho_pos={} morpho_liq={} | aave_pos={} aave_critical={} aave_liq={} min_hf={}",
                 head_block,
@@ -316,29 +337,13 @@ pub async fn run_liquidation_engine<P>(
                 aave_store.positions.len(),
                 critical_aave,
                 aave_liqs.len(),
-                min_hf_f64
-                    .map(|v| format!("{v:.4}"))
-                    .unwrap_or_else(|| "N/A".to_string()),
+                min_hf_str,
             );
             last_heartbeat = Instant::now();
         }
 
         // 每 10 分钟向 Telegram 推送一次清算引擎运行汇总卡片
         if last_tg_summary.elapsed() >= Duration::from_secs(TG_SUMMARY_INTERVAL_SECS) {
-            let min_hf_str = aave_store
-                .positions
-                .values()
-                .map(|p| p.health_factor)
-                .min()
-                .map(|hf| {
-                    let scaled: u128 = (hf / U256::from(1_000_000_000_000_000u64))
-                        .try_into()
-                        .unwrap_or(999_999);
-                    format!("{:.4}", scaled as f64 / 1000.0)
-                })
-                .unwrap_or_else(|| "N/A".to_string());
-            let critical_aave = aave_store.critical_borrowers(LendingProtocol::AaveV3).len()
-                + aave_store.critical_borrowers(LendingProtocol::Seamless).len();
             alerts.notify(
                 "liq_10m_summary",
                 AlertLevel::Info,
@@ -466,6 +471,7 @@ pub async fn run_liquidation_engine<P>(
             );
 
             if let Some(ref client) = executor_client {
+                let effective_shadow = config.liq_shadow_mode || paused.load(Ordering::Relaxed);
                 let store_guard = pool_store.read().await;
                 match client
                     .simulate_and_execute(
@@ -474,7 +480,7 @@ pub async fn run_liquidation_engine<P>(
                         head_block,
                         base_fee_wei,
                         config.liq_estimated_gas_units.saturating_add(120_000),
-                        config.liq_shadow_mode,
+                        effective_shadow,
                     )
                     .await
                 {
