@@ -25,6 +25,17 @@ pub mod base_addresses {
     pub const MORPHO: Address = address!("BAa5CC21fd487B8Fcc2F632f3F4E8D37262a0842");
     pub const WELL: Address = address!("A88594D404727625A9437C3f886C7643872296AE");
 
+    // 经链上实盘深度 + GoPlus 零税（0/0 tax, non-honeypot）验证的高活跃跨 DEX 长尾代币
+    pub const VVV: Address = address!("acfE6019Ed1A7Dc6f7B508C02d1b04ec88cC21bf");
+    pub const USOL: Address = address!("311935Cd80B76769bF2ecC9D8Ab7635b2139cf82");
+    pub const ICNT: Address = address!("E0Cd4cAcDdcBF4f36e845407CE53E87717b6601D");
+    pub const ELSA: Address = address!("29CC30f9D113B356Ce408667aa6433589CeCBDcA");
+    pub const REPPO: Address = address!("Ff8104251E7761163faC3211eF5583FB3F8583d6");
+    pub const CLANKER: Address = address!("1bc0c42215582d5A085795f4baDbaC3ff36d1Bcb");
+    pub const NVDAC: Address = address!("b20000000000000000000078ee7ce2fe4908108c");
+    pub const BNKR: Address = address!("22aF33FE49fD1Fa80c7149773dDe5890D3c76F3b");
+    pub const KTA: Address = address!("c0634090F2Fe6c6d75e61Be2b949464aBB498973");
+
     // Uniswap V2 on Base
     pub const UNISWAP_V2_FACTORY: Address = address!("8909Dc15e40173Ff4699343b6eB8132c65e18eC6");
     pub const UNISWAP_V2_ROUTER02: Address = address!("4752ba5DBc23f44D87826276BF6Fd6b1C372aD24");

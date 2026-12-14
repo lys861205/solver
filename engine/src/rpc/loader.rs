@@ -11,10 +11,10 @@ use futures_util::stream::{self, StreamExt};
 use tracing::{debug, info, warn};
 
 use crate::config::base_addresses::{
-    AERO, AERODROME_CL_FACTORY, AERODROME_V2_FACTORY, BRETT, CBBTC, CBETH, DEGEN, EURC,
-    GAS_PRICE_ORACLE, MORPHO, MULTICALL3, PANCAKE_V3_FACTORY, SUSHI_V3_FACTORY, TOSHI,
-    UNISWAP_V2_FACTORY, UNISWAP_V3_FACTORY, UNISWAP_V4_POOL_MANAGER, UNISWAP_V4_STATE_VIEW, USDBC,
-    USDC, VIRTUAL, WELL, WETH, WSTETH,
+    AERO, AERODROME_CL_FACTORY, AERODROME_V2_FACTORY, BNKR, BRETT, CBBTC, CBETH, CLANKER, DEGEN,
+    ELSA, EURC, GAS_PRICE_ORACLE, ICNT, KTA, MORPHO, MULTICALL3, NVDAC, PANCAKE_V3_FACTORY, REPPO,
+    SUSHI_V3_FACTORY, TOSHI, UNISWAP_V2_FACTORY, UNISWAP_V3_FACTORY, UNISWAP_V4_POOL_MANAGER,
+    UNISWAP_V4_STATE_VIEW, USDBC, USDC, USOL, VIRTUAL, VVV, WELL, WETH, WSTETH,
 };
 use crate::dex::{DexPool, DexProtocol, Pool, UniV2Pool, UniV3Pool, V4PoolKey};
 use crate::math::v3::{MAX_TICK, MIN_TICK};
@@ -366,10 +366,29 @@ pub fn default_base_token_pairs() -> Vec<(Address, Address)> {
         (WETH, DEGEN),
         (USDC, DEGEN),
         (WETH, TOSHI),
+        (USDC, TOSHI),
         (WETH, MORPHO),
         (USDC, MORPHO),
         (WETH, WELL),
         (USDC, WELL),
+        // 经链上多池分散度 + 零转账税验证的高波动跨所长尾币对（覆盖 UniV3/V4 ↔ AeroV2/Slipstream ↔ PancakeV3）
+        (WETH, VVV),
+        (USDC, VVV),
+        (WETH, USOL),
+        (USDC, USOL),
+        (CBBTC, USOL), // 连通 Aero Slipstream 与 PancakeV3 的高成交量 SOL/cbBTC 池
+        (USDC, ICNT),  // UniV3 ↔ PancakeV3 双边百万刀成交量对冲池
+        (WETH, ICNT),
+        (USDC, ELSA),  // PancakeV3 ↔ UniV3 跨所活跃池
+        (WETH, REPPO), // UniV3 (USDC/WETH) ↔ AeroV2 (WETH) 纯链上定价 AI 长尾池
+        (USDC, REPPO),
+        (WETH, CLANKER),
+        (USDC, CLANKER),
+        (WETH, NVDAC), // Aero Slipstream ↔ UniV3 ↔ UniV4 美股映射高换手池
+        (USDC, NVDAC),
+        (WETH, BNKR),
+        (WETH, KTA),
+        (USDC, KTA),
     ]
 }
 
@@ -739,6 +758,8 @@ pub async fn discover_pools_with_dynamic<P: Provider + Clone>(
 
     let mut verified_dynamic_tokens: HashSet<Address> = HashSet::new();
     let mut dynamic_added = 0usize;
+    // 预留一半动态配额给 Step 3 跨所联动扩展，防止 Step 1 被单池代币占满导致无法补齐第 2 个 DEX 池形成套利闭环
+    let primary_scan_cap = (dyn_cfg.max_pools / 2).max(1);
 
     if !ranked.is_empty() {
         let mut probe_calls = Vec::with_capacity(ranked.len() * 5);
@@ -752,7 +773,7 @@ pub async fn discover_pools_with_dynamic<P: Provider + Clone>(
 
         if let Ok(probe_res) = multicall3_aggregate(provider, probe_calls).await {
             for (idx, &(addr, _hits)) in ranked.iter().enumerate() {
-                if dynamic_added >= dyn_cfg.max_pools {
+                if dynamic_added >= primary_scan_cap {
                     break;
                 }
                 let base = idx * 5;
