@@ -2438,7 +2438,7 @@ async fn main() -> Result<()> {
     );
 
     // Telegram 每 10 分钟 DEX 搬砖汇总定时器和区间快照游标
-    let mut tg_summary_tick = tokio::time::interval(Duration::from_secs(600));
+    let mut tg_summary_tick = tokio::time::interval(Duration::from_secs(1800));
     tg_summary_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tg_summary_tick.tick().await; // 跳过 t=0 立即触发
     let mut prev_tg_verified_hits: u64 = 0;
@@ -2505,9 +2505,9 @@ async fn main() -> Result<()> {
                 alerts.notify(
                     "dex_10m_summary",
                     AlertLevel::Info,
-                    "📊 DEX 套利 10 分钟汇总",
+                    "📊 DEX 套利 30 分钟汇总",
                     format!(
-                        "近 10 分钟 Quoter 核验: {} 次\n近 10 分钟 B+1 存活: {}\n近 10 分钟存活净利: {}\n累计 B+1 存活: {}\n累计存活净利: {}\n历史单笔最高存活: {}",
+                        "近 30 分钟 Quoter 核验: {} 次\n近 30 分钟 B+1 存活: {}\n近 30 分钟存活净利: {}\n累计 B+1 存活: {}\n累计存活净利: {}\n历史单笔最高存活: {}",
                         d_verified,
                         win_rate,
                         format_eth(d_survived_net),

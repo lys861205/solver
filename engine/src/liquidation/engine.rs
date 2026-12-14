@@ -44,7 +44,7 @@ const RPC_CONCURRENCY: usize = 10;
 /// 心跳日志间隔（秒）：即使行情平稳无破产单，也定期输出跟踪规模与最低健康因子
 const HEARTBEAT_INTERVAL_SECS: u64 = 60;
 /// Telegram 清算引擎定时汇总间隔（秒，10 分钟）
-const TG_SUMMARY_INTERVAL_SECS: u64 = 600;
+const TG_SUMMARY_INTERVAL_SECS: u64 = 1800;
 
 /// Morpho 官方公共 GraphQL API（拉取 Base 链创世以来所有高危历史借款仓位）
 const MORPHO_GRAPHQL_URL: &str = "https://api.morpho.org/graphql";
@@ -350,7 +350,7 @@ pub async fn run_liquidation_engine<P>(
             alerts.notify(
                 "liq_10m_summary",
                 AlertLevel::Info,
-                "📊 清算引擎 10 分钟汇总",
+                "📊 清算引擎 30 分钟汇总",
                 format!(
                     "当前区块: {}\nMorpho Blue: {} 市场 / {} 仓位 (可清算 {})\nAave + Seamless: {} 活跃 / {} 高危 (可清算 {})\n全库最低健康因子: {}",
                     head_block,
